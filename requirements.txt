@@ -12,6 +12,7 @@ ddgs
 tenacity
 python-dotenv
 scikit-learn
+dowhy
 econml
 langchain
 langchain-core
