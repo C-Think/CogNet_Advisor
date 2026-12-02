@@ -1,33 +1,21 @@
 # SECTION 1: IMPORTS
+
 import os
 import json
+import time
 import re
 import hashlib
-import math
-import uuid
-from collections import defaultdict
 import requests
-import textwrap
 import numpy as np
 import networkx as nx
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.backends.backend_pdf import PdfPages
 from io import BytesIO
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Tuple, Any
 from dataclasses import dataclass, field
+import textwrap
 from PIL import Image
-
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
-try:
-    from neo4j import GraphDatabase
-except ImportError:
-    GraphDatabase = None
 
 import streamlit as st
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
@@ -42,170 +30,19 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 
 import pandas as pd
 from sklearn.linear_model import LinearRegression, Ridge
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 from sklearn.model_selection import KFold
-from econml.dml import LinearDML, CausalForestDML
-from econml.score import RScorer
+from econml.dml import LinearDML
+from sklearn.ensemble import GradientBoostingRegressor
+
+import dowhy
+from dowhy import CausalModel
 
 
-# SECTION 1.5: HYBRID COGNITIVE GRAPH INFRASTRUCTURE
-NEO4J_URI = os.environ.get("NEO4J_URI", "").strip()
-NEO4J_USERNAME = os.environ.get("NEO4J_USERNAME", "neo4j").strip()
-NEO4J_PASSWORD = os.environ.get("NEO4J_PASSWORD", "").strip()
-NEO4J_DATABASE = os.environ.get("NEO4J_DATABASE", "neo4j").strip()
-GRAPH_ATTENTION_DAMPING = float(os.environ.get("GRAPH_ATTENTION_DAMPING", "0.85"))
-GRAPH_ATTENTION_STEPS = int(os.environ.get("GRAPH_ATTENTION_STEPS", "12"))
-GRAPH_EXTRACTION_MAX_CHARS = int(os.environ.get("GRAPH_EXTRACTION_MAX_CHARS", "12000"))
 
+# SECTION 2: API KEY & PATH MANAGEMENT
 
-def _safe_float(value, default=0.0):
-    try:
-        value = float(value)
-        return value if math.isfinite(value) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def softmax(values, temperature=1.0):
-    """Numerically stable softmax. Outputs relative weights, not calibrated probabilities."""
-    arr = np.asarray(values, dtype=float)
-    if arr.size == 0:
-        return np.asarray([], dtype=float)
-    arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
-    arr = arr / max(float(temperature), 1e-6)
-    arr -= np.max(arr)
-    exp_values = np.exp(np.clip(arr, -60, 60))
-    return exp_values / max(float(exp_values.sum()), 1e-12)
-
-
-def calculate_course_matches(profile, features):
-    """Heuristic FSLSM-course compatibility scores in [0, 1]."""
-    return {
-        "Visual": _safe_float(profile.get("visual", 0.5)) * _safe_float(features.get("C_vis", 0.5)),
-        "Sensing": _safe_float(profile.get("sensing", 0.5)) * _safe_float(features.get("C_prac", 0.5)),
-        "Active": _safe_float(profile.get("active", 0.5)) * _safe_float(features.get("C_prac", 0.5)),
-        "Global": _safe_float(profile.get("global", 0.5)) * _safe_float(features.get("C_struct", 0.5)),
-    }
-
-
-def add_attention_scores(graph, iterations=GRAPH_ATTENTION_STEPS,
-                         damping=GRAPH_ATTENTION_DAMPING, personalization=None):
-    """Deterministic, weighted, personalized PageRank-style attention propagation."""
-    if graph.number_of_nodes() == 0:
-        return {}
-    nodes = list(graph.nodes())
-    n = len(nodes)
-    prior = {node: max(0.0, _safe_float((personalization or {}).get(node, 0.0))) for node in nodes}
-    if sum(prior.values()) <= 0:
-        prior = {node: 1.0 / n for node in nodes}
-    else:
-        z = sum(prior.values())
-        prior = {node: value / z for node, value in prior.items()}
-
-    attention = dict(prior)
-    transition = {}
-    for u in nodes:
-        outgoing = list(graph.out_edges(u, data=True))
-        if not outgoing:
-            transition[u] = []
-            continue
-        logits = [math.log(max(1e-8, _safe_float(d.get("attention_weight", d.get("probability", 0.5)), 0.5)))
-                  for _, _, d in outgoing]
-        weights = softmax(logits, temperature=1.0)
-        transition[u] = [(v, float(w)) for (_, v, _), w in zip(outgoing, weights)]
-
-    for _ in range(max(1, int(iterations))):
-        updated = {node: (1.0 - damping) * prior[node] for node in nodes}
-        dangling_mass = 0.0
-        for u in nodes:
-            if not transition[u]:
-                dangling_mass += attention[u]
-                continue
-            for v, share in transition[u]:
-                updated[v] += damping * attention[u] * share
-        if dangling_mass:
-            for node in nodes:
-                updated[node] += damping * dangling_mass * prior[node]
-        total = sum(updated.values())
-        attention = {node: value / max(total, 1e-12) for node, value in updated.items()}
-
-    nx.set_node_attributes(graph, attention, "attention")
-    for u, v, data in graph.edges(data=True):
-        data["attention"] = attention.get(u, 0.0) * _safe_float(data.get("attention_weight", data.get("probability", 0.5)))
-    return attention
-
-
-class Neo4jGraphStore:
-    """Optional Neo4j persistence layer. NetworkX remains the in-process graph engine."""
-    def __init__(self, uri=None, username=None, password=None, database=None):
-        self.uri = (uri or NEO4J_URI).strip()
-        self.username = username or NEO4J_USERNAME
-        self.password = password or NEO4J_PASSWORD
-        self.database = database or NEO4J_DATABASE
-        self.driver = None
-        self.last_error = None
-        if not self.uri:
-            self.last_error = "NEO4J_URI is not configured; NetworkX-only mode is active."
-            return
-        if GraphDatabase is None:
-            self.last_error = "neo4j package is missing. Install neo4j>=5."
-            return
-        try:
-            self.driver = GraphDatabase.driver(self.uri, auth=(self.username, self.password))
-            self.driver.verify_connectivity()
-            with self.driver.session(database=self.database) as session:
-                session.run("CREATE CONSTRAINT cognitive_node_id IF NOT EXISTS FOR (n:CognitiveNode) REQUIRE n.id IS UNIQUE")
-        except Exception as exc:
-            self.last_error = str(exc)
-            if self.driver:
-                self.driver.close()
-            self.driver = None
-
-    @property
-    def connected(self):
-        return self.driver is not None
-
-    def persist_graph(self, graph, graph_name="cognitive_graph"):
-        if not self.connected:
-            return False, self.last_error or "Neo4j is unavailable."
-        nodes = []
-        for node, attrs in graph.nodes(data=True):
-            raw_node_id = str(attrs.get("id") or str(node))
-            node_id = f"{graph_name}::{raw_node_id}"
-            props = {k: v for k, v in attrs.items() if isinstance(v, (str, int, float, bool)) or v is None}
-            props.update({"id": node_id, "name": str(node), "graph_name": graph_name,
-                          "node_type": str(attrs.get("type", "concept"))})
-            nodes.append(props)
-        edges = []
-        for u, v, attrs in graph.edges(data=True):
-            source_id = f"{graph_name}::{graph.nodes[u].get('id') or u}"
-            target_id = f"{graph_name}::{graph.nodes[v].get('id') or v}"
-            rel = str(attrs.get("relation", "RELATED_TO"))
-            key = hashlib.sha256(f"{graph_name}|{source_id}|{target_id}|{rel}".encode()).hexdigest()
-            props = {k: val for k, val in attrs.items() if isinstance(val, (str, int, float, bool)) or val is None}
-            props.update({"key": key, "relation": rel, "graph_name": graph_name})
-            edges.append({"source_id": source_id, "target_id": target_id, "props": props})
-        try:
-            with self.driver.session(database=self.database) as session:
-                session.execute_write(lambda tx: tx.run(
-                    "UNWIND $rows AS row MERGE (n:CognitiveNode {id: row.id}) SET n += row", rows=nodes).consume())
-                session.execute_write(lambda tx: tx.run(
-                    "UNWIND $rows AS row MATCH (a:CognitiveNode {id: row.source_id}) "
-                    "MATCH (b:CognitiveNode {id: row.target_id}) "
-                    "MERGE (a)-[r:COGNITIVE_RELATION {key: row.props.key}]->(b) SET r += row.props",
-                    rows=edges).consume())
-            return True, f"Persisted {len(nodes)} nodes and {len(edges)} relationships to Neo4j."
-        except Exception as exc:
-            self.last_error = str(exc)
-            return False, self.last_error
-
-    def close(self):
-        if self.driver:
-            self.driver.close()
-
-
-# SECTION 2: API KEY & MODEL CONFIG
 API_KEY_FILE = ".api_key"
 CACHE_DIR = "./cache/"
 os.makedirs(CACHE_DIR, exist_ok=True)
@@ -215,23 +52,25 @@ LOGO_PATH = os.path.join(BASE_DIR, "CognetAdvisor.png")
 if not os.path.exists(LOGO_PATH):
     LOGO_PATH = None
 
-DEFAULT_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o")
-FALLBACK_MODEL = "gpt-3.5-turbo"
-MODEL_NAME = os.environ.get("OPENAI_MODEL", DEFAULT_MODEL)
-
 
 def load_api_key():
+    # 1. Try Streamlit secrets first (for deployment on Streamlit Cloud)
     try:
         if "OPENAI_API_KEY" in st.secrets:
             return st.secrets["OPENAI_API_KEY"]
-    except Exception:
+    except:
         pass
+
+    # 2. Try environment variable (local development)
     key = os.environ.get("OPENAI_API_KEY")
     if key:
         return key
+
+    # 3. Try local .api_key file (legacy / local)
     if os.path.exists(API_KEY_FILE):
         with open(API_KEY_FILE, "r") as f:
             return f.read().strip()
+
     return None
 
 
@@ -247,126 +86,96 @@ def clear_api_key():
         del os.environ["OPENAI_API_KEY"]
 
 
-def get_model_name():
-    try:
-        if "OPENAI_MODEL" in st.secrets:
-            return st.secrets["OPENAI_MODEL"]
-    except Exception:
-        pass
-    return MODEL_NAME
+# SECTION 2.5: SOURCE DETECTION AND CONTENT COMPARISON
 
-
-def build_llm():
-    primary = get_model_name()
-    try:
-        is_reasoning_model = primary.startswith("gpt-6") or primary.startswith("o1") or primary.startswith("o3")
-        if is_reasoning_model:
-            client = ChatOpenAI(model=primary) 
-        else:
-            client = ChatOpenAI(model=primary, temperature=0.2)
-        client.invoke("ping")
-        return client, primary
-    except Exception as e:
-        try:
-            st.warning(
-                f"⚠ Model `{primary}` unavailable ({str(e)[:120]}). "
-                f"Falling back to `{FALLBACK_MODEL}`. "
-                f"Upgrade your API tier or upgrade `openai` / `langchain-openai` "
-                f"to enable `{primary}`."
-            )
-        except Exception:
-            pass
-        return ChatOpenAI(model=FALLBACK_MODEL, temperature=0.2), FALLBACK_MODEL
-
-
-def check_password() -> bool:
-    try:
-        stored = st.secrets["APP_PASSWORD"] if "APP_PASSWORD" in st.secrets else None
-    except Exception:
-        stored = None
-    if not stored:
-        stored = os.environ.get("APP_PASSWORD", None)
-    if not stored:
-        return True
-
-    def enter():
-        if st.session_state.get("password", "") == stored:
-            st.session_state["password_correct"] = True
-            if "password" in st.session_state:
-                del st.session_state["password"]
-        else:
-            st.session_state["password_correct"] = False
-
-    if "password_correct" not in st.session_state:
-        st.text_input("🔒 Enter Access Password", type="password",
-                      on_change=enter, key="password")
-        return False
-    elif not st.session_state["password_correct"]:
-        st.text_input("🔒 Enter Access Password", type="password",
-                      on_change=enter, key="password")
-        st.error("😕 Password incorrect")
-        return False
-    return True
-
-
-# SECTION 2.5: SOURCE DETECTION
 def get_country_domains(country: str) -> List[str]:
-    m = {
-        "Pakistan": ['.pk', '.edu.pk'], "USA": ['.us', '.edu'], "UK": ['.uk', '.ac.uk'],
-        "Canada": ['.ca'], "Australia": ['.au', '.edu.au'], "India": ['.in', '.ac.in'],
-        "Germany": ['.de'], "France": ['.fr'], "China": ['.cn', '.edu.cn'],
-        "Japan": ['.jp', '.ac.jp'], "South Korea": ['.kr', '.ac.kr'],
-        "Singapore": ['.sg', '.edu.sg'], "Malaysia": ['.my', '.edu.my'],
-        "UAE": ['.ae', '.ac.ae'], "Saudi Arabia": ['.sa', '.edu.sa'],
-        "Egypt": ['.eg', '.edu.eg'], "South Africa": ['.za', '.ac.za'],
-        "Brazil": ['.br', '.edu.br'], "Mexico": ['.mx', '.edu.mx'],
-        "Italy": ['.it'], "Spain": ['.es'], "Netherlands": ['.nl'],
-        "Sweden": ['.se'], "Norway": ['.no'], "Russia": ['.ru'], "Other": []
+    """Return country-specific domain patterns based on the student's country."""
+    country_domain_map = {
+        "Pakistan": ['.pk', '.edu.pk'],
+        "USA": ['.us', '.edu'],
+        "UK": ['.uk', '.ac.uk'],
+        "Canada": ['.ca'],
+        "Australia": ['.au', '.edu.au'],
+        "India": ['.in', '.ac.in'],
+        "Germany": ['.de'],
+        "France": ['.fr'],
+        "China": ['.cn', '.edu.cn'],
+        "Japan": ['.jp', '.ac.jp'],
+        "South Korea": ['.kr', '.ac.kr'],
+        "Singapore": ['.sg', '.edu.sg'],
+        "Malaysia": ['.my', '.edu.my'],
+        "UAE": ['.ae', '.ac.ae'],
+        "Saudi Arabia": ['.sa', '.edu.sa'],
+        "Egypt": ['.eg', '.edu.eg'],
+        "South Africa": ['.za', '.ac.za'],
+        "Brazil": ['.br', '.edu.br'],
+        "Mexico": ['.mx', '.edu.mx'],
+        "Italy": ['.it'],
+        "Spain": ['.es'],
+        "Netherlands": ['.nl'],
+        "Sweden": ['.se'],
+        "Norway": ['.no'],
+        "Russia": ['.ru'],
+        "Other": []
     }
-    return m.get(country, [])
+    return country_domain_map.get(country, [])
 
 
-def clean_source_url(url: str) -> str:
-    if not url:
-        return ""
-    for p in ["Scraped from ", "Scraped from: ", "Scraped from - "]:
-        if url.startswith(p):
-            return url[len(p):].strip()
-    return url.strip()
-
-
-def detect_course_source(source_url: str, student_country: str,
-                          student_university: str = None) -> Tuple[str, str]:
-    if not source_url or source_url in ['Unknown',
-                                         'Semantic estimation (no content found)',
-                                         'Fallback']:
+def detect_course_source(
+    source_url: str,
+    student_country: str,
+    student_university: str = None
+) -> Tuple[str, str]:
+    """
+    Dynamically detect whether a course is regional, international, or semantic.
+    Returns: (source_type, source_label)
+    """
+    if source_url in ['Unknown', 'Semantic estimation (no content found)', 'Fallback']:
         return "semantic", "Semantic Estimation"
-    sl = source_url.lower()
-    cds = get_country_domains(student_country)
-    uni_match = False
+    
+    source_lower = source_url.lower()
+    country_domains = get_country_domains(student_country)
+    
+    # Check if source contains the student's university name
+    university_match = False
     if student_university:
-        for part in student_university.lower().replace(' ', '').split(','):
-            if part.strip() and part.strip() in sl:
-                uni_match = True
+        uni_parts = student_university.lower().replace(' ', '').split(',')
+        for part in uni_parts:
+            if part.strip() and part.strip() in source_lower:
+                university_match = True
                 break
-    if uni_match or any(d in sl for d in cds):
+    
+    # Check if source contains country-specific domain
+    country_domain_match = any(domain in source_lower for domain in country_domains)
+    
+    if university_match or country_domain_match:
         return "regional", f"Regional ({student_country})"
     
-    if sl.startswith("http"):
-        return "international", "International (Foreign URL)"
-        
+    # Check for international platforms
+    international_patterns = [
+        'coursera', 'udemy', 'edx', 'udacity', 'linkedin', 'datacamp',
+        'pluralsight', 'khanacademy', 'mit.edu', 'stanford.edu', 'harvard.edu'
+    ]
+    if any(pattern in source_lower for pattern in international_patterns):
+        return "international", "International (Global Platform)"
+    
+    # Check for foreign university
+    if '.edu' in source_lower and not any(domain in source_lower for domain in country_domains):
+        return "international", "International (Foreign University)"
+    
     return "semantic", "Semantic Estimation"
 
 
 def get_course_content_comparison(course_name: str, source_type: str, features: Dict) -> Dict:
-    c = {
+    """
+    Generate a comparison of course contents based on source type and features.
+    """
+    comparison = {
         "regional": {
             "format": "Detailed PDF syllabus",
             "structure": "12-16 weeks of weekly topics",
-            "credit_hours": f"{features.get('credit_hours', '3+1')} (theory + lab)"
-                if features.get('credit_hours', 'Unknown') != 'Unknown' else "Not specified",
-            "lab_component": "1 credit hour lab" if str(features.get('credit_hours', '')).endswith('+1')
-                else "No lab specified",
+            "credit_hours": f"{features.get('credit_hours', '3+1')} (theory + lab)" if features.get('credit_hours', 'Unknown') != 'Unknown' else "Not specified",
+            "lab_component": "1 credit hour lab" if str(features.get('credit_hours', '')).endswith('+1') else "No lab specified",
             "assessment": "Midterm, Final, Assignments, Lab Work",
             "textbook": "Specific local textbook references",
             "learning_style": "Structured, sequential, in-depth"
@@ -383,21 +192,24 @@ def get_course_content_comparison(course_name: str, source_type: str, features: 
         "semantic": {
             "format": "No syllabus found",
             "structure": "Estimated from course name",
-            "credit_hours": "Estimated", "lab_component": "Estimated",
-            "assessment": "Estimated", "textbook": "Estimated",
+            "credit_hours": "Estimated",
+            "lab_component": "Estimated",
+            "assessment": "Estimated",
+            "textbook": "Estimated",
             "learning_style": "Estimated"
         }
     }
-    return c.get(source_type, c["semantic"])
+    return comparison.get(source_type, comparison["semantic"])
 
 
 def get_learning_resources(course_name: str) -> Dict[str, List[str]]:
-    m = {
+    """Suggest online learning platforms and courses based on the recommended course."""
+    platform_map = {
         "Computer Graphics": {
             "Coursera": ["Computer Graphics - UC San Diego", "Interactive Computer Graphics - Stanford"],
             "Udemy": ["Learn Computer Graphics with OpenGL", "Game Development & Computer Graphics"],
             "MIT OpenCourseWare": ["Computer Graphics (6.837)", "Introduction to Computer Graphics (6.856)"],
-            "YouTube": ["The Cherno", "Two Minute Papers"]
+            "YouTube": ["The Cherno (C++/Graphics tutorials)", "Two Minute Papers (Graphics research)"]
         },
         "Artificial Intelligence": {
             "Coursera": ["AI for Everyone - Andrew Ng", "Machine Learning - Stanford"],
@@ -415,7 +227,7 @@ def get_learning_resources(course_name: str) -> Dict[str, List[str]]:
             "Coursera": ["Algorithms, Part I - Princeton", "Data Structures and Algorithms - UC San Diego"],
             "edX": ["Data Structures - MIT", "Algorithm Design and Analysis - Penn"],
             "Udemy": ["Master the Coding Interview: Data Structures + Algorithms"],
-            "GeeksforGeeks": ["DSA Self Paced"]
+            "GeeksforGeeks": ["Data Structures and Algorithms Self Paced"]
         },
         "Theory of Automata": {
             "Coursera": ["Automata Theory - Stanford", "Introduction to Automata - IIT"],
@@ -441,15 +253,20 @@ def get_learning_resources(course_name: str) -> Dict[str, List[str]]:
             "edX": ["Computer Networking - Georgia Tech", "Network Security - MIT"]
         }
     }
-    return m.get(course_name, {
+    return platform_map.get(course_name, {
         "Coursera": [f"Search for courses related to {course_name}"],
         "Udemy": [f"Search for courses related to {course_name}"],
         "edX": [f"Search for courses related to {course_name}"]
     })
 
+# SECTION 2.6: RESOURCES WITH URLS
 
 def get_learning_resources_with_urls(course_name: str) -> Dict[str, List[Tuple[str, str]]]:
-    m = {
+    """
+    Return dict of platform -> list of (course_name, url) for the given course.
+    The mapping is dynamic per course name – extend as needed.
+    """
+    course_map = {
         "Computer Graphics": {
             "Coursera": [
                 ("Computer Graphics - UC San Diego", "https://www.coursera.org/learn/computer-graphics"),
@@ -464,8 +281,8 @@ def get_learning_resources_with_urls(course_name: str) -> Dict[str, List[Tuple[s
                 ("Introduction to Computer Graphics (6.856)", "https://ocw.mit.edu/courses/6-856-introduction-to-computer-graphics-fall-2015/")
             ],
             "YouTube": [
-                ("The Cherno", "https://www.youtube.com/user/TheCherno"),
-                ("Two Minute Papers", "https://www.youtube.com/user/keeroyz")
+                ("The Cherno (C++/Graphics tutorials)", "https://www.youtube.com/user/TheCherno"),
+                ("Two Minute Papers (Graphics research)", "https://www.youtube.com/user/keeroyz")
             ]
         },
         "Artificial Intelligence": {
@@ -514,10 +331,10 @@ def get_learning_resources_with_urls(course_name: str) -> Dict[str, List[Tuple[s
                 ("Algorithm Design and Analysis - Penn", "https://www.edx.org/course/algorithm-design-and-analysis")
             ],
             "Udemy": [
-                ("Master the Coding Interview", "https://www.udemy.com/course/master-the-coding-interview-data-structures-algorithms/")
+                ("Master the Coding Interview: Data Structures + Algorithms", "https://www.udemy.com/course/master-the-coding-interview-data-structures-algorithms/")
             ],
             "GeeksforGeeks": [
-                ("DSA Self Paced", "https://www.geeksforgeeks.org/courses/dsa-self-paced")
+                ("Data Structures and Algorithms Self Paced", "https://www.geeksforgeeks.org/courses/dsa-self-paced")
             ]
         },
         "Theory of Automata": {
@@ -533,7 +350,7 @@ def get_learning_resources_with_urls(course_name: str) -> Dict[str, List[Tuple[s
                 ("Theory of Computation Playlist", "https://www.youtube.com/playlist?list=PLBlnK6fEyqRgp46KUv4ZY69yXmpwKOIev")
             ],
             "YouTube": [
-                ("MIT OpenCourseWare", "https://www.youtube.com/playlist?list=PLUl4u3cNGP60_UYpFj6C3tN0N_Tn2dAL6")
+                ("Computer Science Theory - MIT OpenCourseWare", "https://www.youtube.com/playlist?list=PLUl4u3cNGP60_UYpFj6C3tN0N_Tn2dAL6")
             ]
         },
         "Introduction to Data Science": {
@@ -555,11 +372,11 @@ def get_learning_resources_with_urls(course_name: str) -> Dict[str, List[Tuple[s
         },
         "Computer Networks": {
             "Coursera": [
-                ("Computer Networks - UW", "https://www.coursera.org/learn/computer-networking"),
+                ("Computer Networks - University of Washington", "https://www.coursera.org/learn/computer-networking"),
                 ("Network Security - Stanford", "https://www.coursera.org/learn/network-security")
             ],
             "Udemy": [
-                ("Complete Networking Fundamentals", "https://www.udemy.com/course/complete-networking-fundamentals-course/"),
+                ("The Complete Networking Fundamentals Course", "https://www.udemy.com/course/complete-networking-fundamentals-course/"),
                 ("Cisco CCNA", "https://www.udemy.com/course/ccna-200-301/")
             ],
             "Cisco Networking Academy": [
@@ -572,17 +389,20 @@ def get_learning_resources_with_urls(course_name: str) -> Dict[str, List[Tuple[s
             ]
         }
     }
-    if course_name not in m:
+    
+    if course_name not in course_map:
         return {
-            "Coursera": [(f"Search for {course_name}", f"https://www.coursera.org/search?query={course_name.replace(' ', '%20')}")],
-            "Udemy": [(f"Search for {course_name}", f"https://www.udemy.com/courses/search/?q={course_name.replace(' ', '+')}")],
-            "edX": [(f"Search for {course_name}", f"https://www.edx.org/search?q={course_name.replace(' ', '+')}")]
+            "Coursera": [(f"Search for courses related to {course_name}", f"https://www.coursera.org/search?query={course_name.replace(' ', '%20')}")],
+            "Udemy": [(f"Search for courses related to {course_name}", f"https://www.udemy.com/courses/search/?q={course_name.replace(' ', '+')}")],
+            "edX": [(f"Search for courses related to {course_name}", f"https://www.edx.org/search?q={course_name.replace(' ', '+')}")]
         }
-    return m[course_name]
+    return course_map[course_name]
 
 
-# SECTION 3: FSLSM QUESTION BANK
+# SECTION 3: FSLSM QUESTION BANK (44 items - COMPLETE)
+
 FSLSM_QUESTIONS = [
+    # Active/Reflective Dimension (11 questions)
     ("I understand something better after I (a) try it out. (b) think it through.", "ACT_REF", "a"),
     ("I would rather be considered (a) realistic. (b) innovative.", "SEN_INT", "a"),
     ("When I think about what I did yesterday, I am most likely to get (a) a picture. (b) words.", "VIS_VER", "a"),
@@ -614,33 +434,50 @@ FSLSM_QUESTIONS = [
     ("I more easily remember (a) something I have done. (b) something I have thought a lot about.", "ACT_REF", "a"),
     ("When I have to perform a task, I prefer to (a) master one way of doing it. (b) come up with new ways of doing it.", "SEN_INT", "a"),
     ("When someone is showing me data, I prefer (a) charts or graphs. (b) text summarizing the results.", "VIS_VER", "a"),
-    ("When writing a paper, I am more likely to (a) work on the beginning and progress forward. (b) work on different parts and then order them.", "SEQ_GLO", "a"),
-    ("When I have to work on a group project, I first want to (a) have 'group brainstorming'. (b) brainstorm individually and then come together.", "ACT_REF", "a"),
+    ("When writing a paper, I am more likely to (a) work on (think about or write) the beginning of the paper and progress forward. (b) work on (think about or write) different parts of the paper and then order them.", "SEQ_GLO", "a"),
+    ("When I have to work on a group project, I first want to (a) have 'group brainstorming' where everyone contributes ideas. (b) brainstorm individually and then come together as a group to compare ideas.", "ACT_REF", "a"),
     ("I consider it higher praise to call someone (a) sensible. (b) imaginative.", "SEN_INT", "a"),
     ("When I meet people at a party, I am more likely to remember (a) what they looked like. (b) what they said about themselves.", "VIS_VER", "a"),
-    ("When I am learning a new subject, I prefer to (a) stay focused on that subject. (b) try to make connections between that subject and related subjects.", "SEQ_GLO", "a"),
+    ("When I am learning a new subject, I prefer to (a) stay focused on that subject, learning as much about it as I can. (b) try to make connections between that subject and related subjects.", "SEQ_GLO", "a"),
     ("I am more likely to be considered (a) outgoing. (b) reserved.", "ACT_REF", "a"),
-    ("I prefer courses that emphasize (a) concrete material. (b) abstract material.", "SEN_INT", "a"),
+    ("I prefer courses that emphasize (a) concrete material (facts, data). (b) abstract material (concepts, theories).", "SEN_INT", "a"),
     ("For entertainment, I would rather (a) watch television. (b) read a book.", "VIS_VER", "a"),
-    ("Some teachers start their lectures with an outline. Such outlines are (a) somewhat helpful. (b) very helpful.", "SEQ_GLO", "a"),
-    ("The idea of doing homework in groups with one grade (a) appeals to me. (b) does not appeal to me.", "ACT_REF", "a"),
-    ("When I am doing long calculations, (a) I tend to repeat all my steps and check my work carefully. (b) I find checking my work tiresome.", "SEQ_GLO", "a"),
+    ("Some teachers start their lectures with an outline of what they will cover. Such outlines are (a) somewhat helpful to me. (b) very helpful to me.", "SEQ_GLO", "a"),
+    ("The idea of doing homework in groups, with one grade for the entire group, (a) appeals to me. (b) does not appeal to me.", "ACT_REF", "a"),
+    ("When I am doing long calculations, (a) I tend to repeat all my steps and check my work carefully. (b) I find checking my work tiresome and have to force myself to do it.", "SEQ_GLO", "a"),
     ("I tend to picture places I have been (a) easily and fairly accurately. (b) with difficulty and without much detail.", "VIS_VER", "a"),
-    ("When solving problems in a group, I would be more likely to (a) think of the steps in the solution process. (b) think of possible consequences or applications of the solution.", "SEQ_GLO", "a"),
+    ("When solving problems in a group, I would be more likely to (a) think of the steps in the solution process. (b) think of possible consequences or applications of the solution in a wide range of areas.", "SEQ_GLO", "a"),
 ]
 
 
 def extract_options(q_text):
+    import re
     match = re.search(r'\(a\)\s*(.+?)\s*\(b\)\s*(.+)', q_text)
     if match:
         return match.group(1).strip(), match.group(2).strip()
     return "a", "b"
 
 
-# SECTION 4: UTILITY
+# SECTION 4: UTILITY FUNCTIONS
+
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
 def safe_llm_call(chain, input_data):
     return chain.invoke(input_data)
+
+
+def download_pdf(url: str, timeout: int = 15) -> Optional[str]:
+    filename = f"{hashlib.md5(url.encode()).hexdigest()[:8]}.pdf"
+    path = os.path.join(CACHE_DIR, filename)
+    if os.path.exists(path) and os.path.getsize(path) > 1000:
+        return path
+    try:
+        response = requests.get(url, timeout=timeout, verify=False)
+        response.raise_for_status()
+        with open(path, "wb") as f:
+            f.write(response.content)
+        return path
+    except Exception:
+        return None
 
 
 def build_rag_from_pdf(pdf_path: str, embeddings) -> Optional[Chroma]:
@@ -653,516 +490,673 @@ def build_rag_from_pdf(pdf_path: str, embeddings) -> Optional[Chroma]:
         docs = loader.load()
         splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
         chunks = splitter.split_documents(docs)
-        vs = Chroma.from_documents(documents=chunks, embedding=embeddings,
-                                    persist_directory=persist_dir)
-        vs.persist()
-        return vs
+        vectorstore = Chroma.from_documents(
+            documents=chunks,
+            embedding=embeddings,
+            persist_directory=persist_dir
+        )
+        vectorstore.persist()
+        return vectorstore
     except Exception:
         return None
 
 
-# SECTION 5: RAG PREPARER
+# SECTION 5: BACKGROUND RAG PREPARER
+
 class BackgroundRAGPreparer:
     def __init__(self, llm, embeddings):
         self.llm = llm
         self.embeddings = embeddings
         self.is_ready = False
         self.course_features = {}
-        self.course_contexts = {}
         self.error = None
         self._last_success_url = None
-        self.log: List[str] = []
-
-    def _log(self, msg):
-        self.log.append(msg)
-        print(f"[RAG] {msg}")
 
     def _validate_pdf(self, content: bytes) -> bool:
-        return content.startswith(b'%PDF') and len(content) >= 5120
+        if not content.startswith(b'%PDF'):
+            return False
+        if len(content) < 10240:
+            return False
+        return True
 
-    def _clean_url(self, url):
+    def _clean_url(self, url: str) -> str:
         import urllib.parse
         try:
-            p = urllib.parse.urlparse(url)
-            path = urllib.parse.unquote(p.path)
-            encoded = urllib.parse.quote(path, safe="/,&+()'")
-            return urllib.parse.urlunparse((p.scheme, p.netloc, encoded, p.params,
-                                             p.query, p.fragment))
+            parsed = urllib.parse.urlparse(url)
+            path = urllib.parse.unquote(parsed.path)
+            safe_chars = "/,&+()'"
+            encoded_path = urllib.parse.quote(path, safe=safe_chars)
+            cleaned_url = urllib.parse.urlunparse(
+                (parsed.scheme, parsed.netloc, encoded_path, parsed.params, parsed.query, parsed.fragment)
+            )
+            return cleaned_url
         except Exception:
             return url
 
-    def _try_download_variants(self, base_url, timeout=15):
+    def _try_download_variants(self, base_url: str, timeout: int = 15) -> Optional[Tuple[bytes, str, str]]:
         import urllib.parse
+        parsed = urllib.parse.urlparse(base_url)
         variants = [
-            base_url, base_url.replace('+', '%20'), base_url.replace('+', '_'),
-            base_url.replace('%20', '+'), base_url.replace(' ', '%20'),
-            base_url.replace(' ', '+'), base_url.replace('%20', '_'),
-            base_url.replace(' ', '+').replace('+', ''), base_url.replace('%20', '')
+            base_url,
+            base_url.replace('+', '%20'),
+            base_url.replace('+', '_'),
+            base_url.replace('%20', '+'),
+            base_url.replace(' ', '%20'),
+            base_url.replace(' ', '+'),
+            base_url.replace('%20', '_'),
+            base_url.replace(' ', '+').replace('+', ''),
+            base_url.replace('%20', ''),
         ]
         try:
-            dec = urllib.parse.unquote(base_url)
-            pd = urllib.parse.urlparse(dec)
-            variants.append(urllib.parse.urlunparse((pd.scheme, pd.netloc,
-                                                      pd.path.replace(' ', '%20'),
-                                                      pd.params, pd.query, pd.fragment)))
-            variants.append(urllib.parse.urlunparse((pd.scheme, pd.netloc,
-                                                      pd.path.replace('&', '%26'),
-                                                      pd.params, pd.query, pd.fragment)))
-        except Exception:
+            decoded = urllib.parse.unquote(base_url)
+            parsed_decoded = urllib.parse.urlparse(decoded)
+            path_fixed = parsed_decoded.path.replace(' ', '%20')
+            fixed_url = urllib.parse.urlunparse(
+                (parsed_decoded.scheme, parsed_decoded.netloc, path_fixed,
+                 parsed_decoded.params, parsed_decoded.query, parsed_decoded.fragment)
+            )
+            variants.append(fixed_url)
+            path_fixed_amp = parsed_decoded.path.replace('&', '%26')
+            fixed_url_amp = urllib.parse.urlunparse(
+                (parsed_decoded.scheme, parsed_decoded.netloc, path_fixed_amp,
+                 parsed_decoded.params, parsed_decoded.query, parsed_decoded.fragment)
+            )
+            variants.append(fixed_url_amp)
+        except:
             pass
         variants = list(dict.fromkeys(variants))
-        for u in variants:
+        for i, url in enumerate(variants):
             try:
-                r = requests.get(u, timeout=timeout, verify=False, headers={
+                response = requests.get(url, timeout=timeout, verify=False, headers={
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                    'Accept': 'application/pdf,text/html,*/*;q=0.9'
+                    'Accept': 'application/pdf,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
                 })
-                ct = r.headers.get('Content-Type', '').lower()
-                if r.status_code == 200:
-                    if 'text/html' in ct or 'text/plain' in ct:
+                content_type = response.headers.get('Content-Type', '').lower()
+                if response.status_code == 200:
+                    if 'text/html' in content_type or 'text/plain' in content_type:
                         continue
-                    content = r.content
-                    if (content.startswith(b'<!DOCTYPE') or content.startswith(b'<html')
-                            or b'<head' in content[:200]):
+                    content = response.content
+                    if content.startswith(b'<!DOCTYPE') or content.startswith(b'<html') or b'<head' in content[:200]:
                         continue
                     if self._validate_pdf(content):
-                        fname = hashlib.md5(u.encode()).hexdigest()[:8] + '.pdf'
-                        return (content, fname, u)
+                        fname = hashlib.md5(url.encode()).hexdigest()[:8] + '.pdf'
+                        return (content, fname, url)
+                else:
+                    continue
             except Exception:
                 continue
         return None
 
-    def _download_pdf(self, url, timeout=15):
-        cleaned = self._clean_url(url)
-        path = os.path.join(CACHE_DIR, hashlib.md5(url.encode()).hexdigest()[:8] + '.pdf')
-        if os.path.exists(path) and os.path.getsize(path) > 5120:
+    def _download_pdf(self, url: str, timeout: int = 15) -> Optional[str]:
+        cleaned_url = self._clean_url(url)
+        cache_key = hashlib.md5(url.encode()).hexdigest()[:8]
+        filename = cache_key + '.pdf'
+        path = os.path.join(CACHE_DIR, filename)
+        if os.path.exists(path) and os.path.getsize(path) > 10240:
             with open(path, 'rb') as f:
                 if f.read(4) == b'%PDF':
                     return path
-            try:
-                os.remove(path)
-            except Exception:
-                pass
-        result = (self._try_download_variants(cleaned, timeout)
-                  or self._try_download_variants(url, timeout))
+            os.remove(path)
+        result = self._try_download_variants(cleaned_url, timeout)
+        if result is None:
+            result = self._try_download_variants(url, timeout)
         if result:
             content, fname, success_url = result
             path = os.path.join(CACHE_DIR, fname)
-            with open(path, 'wb') as f:
+            with open(path, "wb") as f:
                 f.write(content)
             self._last_success_url = success_url
             return path
         return None
 
-    def _scrape_course_page(self, url, timeout=15):
+    def _scrape_course_page(self, url: str, timeout: int = 15) -> Optional[str]:
         from bs4 import BeautifulSoup
         try:
-            r = requests.get(url, timeout=timeout, verify=False, headers={
+            response = requests.get(url, timeout=timeout, verify=False, headers={
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
             })
-            if r.status_code == 200:
-                soup = BeautifulSoup(r.text, 'html.parser')
-                for el in soup(['script', 'style', 'meta', 'link', 'noscript']):
-                    el.decompose()
-                text = ' '.join(soup.get_text(separator=' ').split())
-                if len(text) > 50 and any(kw in text.lower() for kw in
-                                          ['syllabus', 'credit', 'outline', 'topic',
-                                           'course', 'week', 'module']):
+            if response.status_code == 200:
+                soup = BeautifulSoup(response.text, 'html.parser')
+                for element in soup(['script', 'style', 'meta', 'link', 'noscript']):
+                    element.decompose()
+                text = soup.get_text(separator=' ')
+                text = ' '.join(text.split())
+                if len(text) > 200:
                     return text
+            return None
         except Exception:
-            pass
-        return None
+            return None
 
-    def _search_university_domain(self, course, degree, university, country):
+    def _search_university_domain(self, course: str, degree: str, university: str, country: str) -> Optional[Tuple[str, str]]:
         try:
             uni_parts = [p.lower() for p in university.split() if len(p) > 3]
-            base = university.lower().replace(' ', '').replace('&', '').replace('.', '')
-            domains = [f"{base}.edu.pk", f"{base}.pk", f"{base}.edu"]
+            domain_patterns = []
+            base_domain = university.lower().replace(' ', '').replace('&', '')
+            domain_patterns.append(f"{base_domain}.edu.pk")
+            domain_patterns.append(f"{base_domain}.pk")
+            domain_patterns.append(f"{base_domain}.edu")
             words = university.split()
             if len(words) >= 2:
-                acr = ''.join([w[0].lower() for w in words if w[0].isalpha()])
-                domains += [f"{acr}.edu.pk", f"{acr}.pk", f"{acr}.edu"]
+                acronym = ''.join([w[0].lower() for w in words if w[0].isalpha()])
+                domain_patterns.append(f"{acronym}.edu.pk")
+                domain_patterns.append(f"{acronym}.pk")
+                domain_patterns.append(f"{acronym}.edu")
             with DDGS() as ddgs:
                 queries = [
                     f"{course} {university} {degree} syllabus",
                     f"{course} {university} course outline",
-                    f"{course} {university} syllabus filetype:pdf",
-                    f"{course} {university} {degree} curriculum",
-                    f"{course} {university} academic courses",
+                    f"{course} {university} syllabus",
+                    f"{course} {university} academic courses"
                 ]
-                if domains:
-                    queries += [f"{course} syllabus site:{domains[0]}",
-                                f"{course} course filetype:pdf site:{domains[0]}"]
                 for q in queries:
-                    try:
-                        results = list(ddgs.text(q, max_results=5))
-                    except Exception:
-                        continue
+                    results = list(ddgs.text(q, max_results=5))
                     for r in results:
-                        url = (r.get('href') or '').strip()
+                        url = r.get('href', '')
                         if not url:
                             continue
-                        ul = url.lower()
-                        valid = any(d and d in ul for d in domains) or any(p in ul for p in uni_parts)
-                        if not valid:
+                        url_lower = url.lower()
+                        is_valid = False
+                        for pattern in domain_patterns:
+                            if pattern in url_lower:
+                                is_valid = True
+                                break
+                        if not is_valid:
+                            for part in uni_parts:
+                                if part in url_lower:
+                                    is_valid = True
+                                    break
+                        country_domain = ".pk" if country.lower() == "pakistan" else ".edu" if country.lower() == "usa" else ""
+                        if is_valid and country_domain and country_domain not in url_lower:
                             continue
-                        cd = ".pk" if country.lower() == "pakistan" else ".edu" if country.lower() == "usa" else ""
-                        if cd and cd not in ul:
-                            continue
-                        return (url, 'pdf' if '.pdf' in ul else 'html')
+                        if is_valid:
+                            if '.pdf' in url_lower:
+                                return (url, 'pdf')
+                            else:
+                                return (url, 'html')
+                for q in [f"{course} {university} syllabus"]:
+                    results = list(ddgs.text(q, max_results=3))
+                    for r in results:
+                        url = r.get('href', '')
+                        if url and ('.edu' in url or '.pk' in url):
+                            if any(p in url.lower() for p in uni_parts):
+                                if '.pdf' in url.lower():
+                                    return (url, 'pdf')
+                                else:
+                                    return (url, 'html')
         except Exception:
             pass
         return None
 
-    def _search_course_outline(self, course, degree, country, university=None):
+    def _search_course_outline(self, course: str, degree: str, country: str, university: str = None) -> Optional[str]:
         try:
             with DDGS() as ddgs:
-                cc = country.lower()
+                country_code = country.lower()
                 queries = []
                 if university:
-                    queries.append(f"{course} {university} {degree} syllabus filetype:pdf")
-                queries += [
-                    f"{course} {degree} syllabus site:.{cc[:2]} filetype:pdf",
-                    f"{course} course outline {country} filetype:pdf",
-                    f"{course} {degree} syllabus filetype:pdf",
-                    f"{course} syllabus filetype:pdf",
-                ]
-                if cc == "pakistan":
+                    queries.append(f"{course} {university} {degree} syllabus")
+                queries.append(f"{course} {degree} syllabus site:.{country_code[:2]}")
+                queries.append(f"{course} course outline {country} filetype:pdf")
+                if country_code == "pakistan":
                     queries.append(f"{course} {degree} syllabus Pakistan filetype:pdf")
+                queries.append(f"{course} {degree} syllabus PDF")
+                queries.append(f"{course} syllabus filetype:pdf")
                 for q in queries:
-                    try:
-                        results = list(ddgs.text(q, max_results=5))
-                    except Exception:
-                        continue
+                    results = list(ddgs.text(q, max_results=5))
                     for r in results:
-                        url = (r.get('href') or '').strip()
-                        if url and '.pdf' in url.lower():
+                        url = r.get('href', '')
+                        if '.pdf' in url.lower():
+                            if country_code == "pakistan" and ".pk" in url:
+                                return url
+                            if country_code == "usa" and ".edu" in url:
+                                return url
                             return url
         except Exception:
             pass
         return None
 
-    def _extract_features_from_context(self, course, context):
+    def _build_rag_from_pdf(self, pdf_path: str) -> Optional[Chroma]:
+        return build_rag_from_pdf(pdf_path, self.embeddings)
+
+    def _extract_features_from_context(self, course: str, context: str) -> Dict:
         try:
             prompt = ChatPromptTemplate.from_messages([
-                SystemMessage(content="Rate this course on Visual, Practical, Structured (0-1). Output strict JSON: C_vis, C_prac, C_struct."),
+                SystemMessage(content="You are an expert in CS curriculum analysis. Rate this course on Visual, Practical, Structured (0-1). Ensure your ratings reflect the specific details of this course. Output strict JSON with keys C_vis, C_prac, C_struct."),
                 HumanMessage(content=f"Course: {course}\nContext: {context[:2000]}")
             ])
-            res = safe_llm_call(prompt | self.llm | StrOutputParser(), {})
+            chain = prompt | self.llm | StrOutputParser()
+            res = safe_llm_call(chain, {})
             match = re.search(r'\{.*\}', res, re.DOTALL)
-            f = json.loads(match.group()) if match else {"C_vis": 0.5, "C_prac": 0.5, "C_struct": 0.5}
-            f["C_vis"] = max(0.2, min(1.0, f.get("C_vis", 0.5)))
-            f["C_prac"] = max(0.1, min(1.0, f.get("C_prac", 0.5)))
-            f["C_struct"] = max(0.1, min(1.0, f.get("C_struct", 0.5)))
-            if f["C_vis"] >= 0.95 and f["C_prac"] >= 0.95 and f["C_struct"] >= 0.95:
-                f["C_vis"], f["C_prac"], f["C_struct"] = 0.9, 0.8, 0.8
-
-            cp = ChatPromptTemplate.from_messages([
-                SystemMessage(content="Extract ONLY credit hours from context. Output only the pattern like '3+1'. If not found, output 'Unknown'."),
+            if match:
+                features = json.loads(match.group())
+            else:
+                features = {"C_vis":0.5, "C_prac":0.5, "C_struct":0.5}
+            features["C_vis"] = max(0.0, min(1.0, features.get("C_vis", 0.5)))
+            features["C_prac"] = max(0.0, min(1.0, features.get("C_prac", 0.5)))
+            features["C_struct"] = max(0.0, min(1.0, features.get("C_struct", 0.5)))
+            features["C_vis"] = max(features["C_vis"], 0.2)
+            features["C_prac"] = max(features["C_prac"], 0.1)
+            features["C_struct"] = max(features["C_struct"], 0.1)
+            if features["C_vis"] >= 0.95 and features["C_prac"] >= 0.95 and features["C_struct"] >= 0.95:
+                features["C_vis"] = min(0.9, features["C_vis"])
+                features["C_prac"] = min(0.8, features["C_prac"])
+                features["C_struct"] = min(0.8, features["C_struct"])
+            credit_prompt = ChatPromptTemplate.from_messages([
+                SystemMessage(content="Extract ONLY the credit hours from the context. Look for patterns like '3+0', '3+1', '2+1', 'Credit Hours: 3', '4 credits', etc. Output ONLY the credit hours string (e.g., '3+1'). If you cannot find a specific credit hours pattern, output 'Unknown'."),
                 HumanMessage(content=f"Context: {context[:1500]}")
             ])
-            raw = safe_llm_call(cp | self.llm | StrOutputParser(), {}).strip()
-            ch = "Unknown"
-            for pat in [r'(\d+)\s*\+\s*(\d+)', r'Credit Hours?\s*:\s*(\d+)',
-                        r'(\d+)\s*credits', r'(\d+)\s*Cr\.\s*Hrs\.', r'(\d+)\s*CH']:
-                m = re.search(pat, raw, re.IGNORECASE)
-                if m:
-                    ch = f"{m.group(1)}+{m.group(2)}" if '+' in pat else f"{m.group(1)}+0"
+            credit_chain = credit_prompt | self.llm | StrOutputParser()
+            credit_hours_raw = safe_llm_call(credit_chain, {}).strip()
+            credit_patterns = [
+                r'(\d+)\s*\+\s*(\d+)',
+                r'Credit Hours?\s*:\s*(\d+)',
+                r'(\d+)\s*credits',
+                r'(\d+)\s*Cr\.\s*Hrs\.',
+                r'(\d+)\s*CH',
+            ]
+            credit_hours = "Unknown"
+            for pattern in credit_patterns:
+                match = re.search(pattern, credit_hours_raw, re.IGNORECASE)
+                if match:
+                    if '+' in pattern:
+                        credit_hours = f"{match.group(1)}+{match.group(2)}"
+                    else:
+                        credit_hours = f"{match.group(1)}+0"
                     break
-            if ch == "Unknown":
-                lab_kw = ["lab", "practical", "programming", "graphics", "networks",
-                          "compiler", "database", "web", "software", "game", "hci",
-                          "human computer", "interaction"]
-                ch = "3+1" if any(k in course.lower() for k in lab_kw) else "3+0"
-            f["credit_hours"] = ch
-            return f
+            if credit_hours == "Unknown":
+                course_lower = course.lower()
+                lab_keywords = ["lab", "practical", "programming", "graphics", "networks", "compiler",
+                                "database", "web", "software", "game", "hci", "human computer", "interaction"]
+                if any(k in course_lower for k in lab_keywords):
+                    credit_hours = "3+1"
+                else:
+                    credit_hours = "3+0"
+            features["credit_hours"] = credit_hours
+            return features
         except Exception:
-            return {"C_vis": 0.5, "C_prac": 0.5, "C_struct": 0.5, "credit_hours": "3+0"}
+            return {"C_vis":0.5, "C_prac":0.5, "C_struct":0.5, "credit_hours":"3+0"}
 
-    def _apply_semantic_fallback(self, course):
+    def _apply_semantic_fallback(self, course: str) -> Dict:
         try:
-            p = ChatPromptTemplate.from_messages([
-                SystemMessage(content="Estimate Visual, Practical, Structured scores for this CS course. Output JSON: C_vis, C_prac, C_struct."),
+            prompt = ChatPromptTemplate.from_messages([
+                SystemMessage(content="You are an expert in CS curricula. Estimate Visual, Practical, Structured scores for this course name. Be specific to this course's typical content. Output JSON with C_vis, C_prac, C_struct."),
                 HumanMessage(content=f"Course: {course}")
             ])
-            res = safe_llm_call(p | self.llm | StrOutputParser(), {})
-            m = re.search(r'\{.*\}', res, re.DOTALL)
-            f = json.loads(m.group()) if m else {"C_vis": 0.5, "C_prac": 0.5, "C_struct": 0.5}
-            f["C_vis"] = max(0.2, min(1.0, f.get("C_vis", 0.5)))
-            f["C_prac"] = max(0.1, min(1.0, f.get("C_prac", 0.5)))
-            f["C_struct"] = max(0.1, min(1.0, f.get("C_struct", 0.5)))
-            lab_kw = ["lab", "practical", "programming", "graphics", "networks",
-                      "compiler", "database", "web", "software", "game", "hci",
-                      "human computer", "interaction"]
-            f["credit_hours"] = "3+1" if any(k in course.lower() for k in lab_kw) else "3+0"
-            return f
-        except Exception:
-            return {"C_vis": 0.5, "C_prac": 0.5, "C_struct": 0.5, "credit_hours": "3+0"}
+            chain = prompt | self.llm | StrOutputParser()
+            res = safe_llm_call(chain, {})
+            match = re.search(r'\{.*\}', res, re.DOTALL)
+            if match:
+                features = json.loads(match.group())
+            else:
+                features = {"C_vis":0.5, "C_prac":0.5, "C_struct":0.5}
+            features["C_vis"] = max(0.2, min(1.0, features.get("C_vis", 0.5)))
+            features["C_prac"] = max(0.1, min(1.0, features.get("C_prac", 0.5)))
+            features["C_struct"] = max(0.1, min(1.0, features.get("C_struct", 0.5)))
+            course_lower = course.lower()
+            lab_keywords = ["lab", "practical", "programming", "graphics", "networks", "compiler",
+                            "database", "web", "software", "game", "hci", "human computer", "interaction"]
+            if any(k in course_lower for k in lab_keywords):
+                features["credit_hours"] = "3+1"
+            else:
+                features["credit_hours"] = "3+0"
+            return features
+        except:
+            return {"C_vis":0.5, "C_prac":0.5, "C_struct":0.5, "credit_hours":"3+0"}
 
-    def _ensure_distinct_features(self, fd):
-        if len(fd) <= 1:
-            return fd
-        first = next(iter(fd.values()))
-        if not all(abs(fd[c]["C_vis"] - first["C_vis"]) < 1e-9 and
-                   abs(fd[c]["C_prac"] - first["C_prac"]) < 1e-9 and
-                   abs(fd[c]["C_struct"] - first["C_struct"]) < 1e-9 for c in fd):
-            return fd
-        for c in fd:
-            new = self._apply_semantic_fallback(c)
-            new["source_url"] = fd[c].get("source_url", "Semantic estimation (no content found)")
-            new["credit_hours"] = fd[c].get("credit_hours", new["credit_hours"])
-            fd[c] = new
-        return fd
+    def _ensure_distinct_features(self, features_dict: Dict[str, Dict]) -> Dict[str, Dict]:
+        if len(features_dict) <= 1:
+            return features_dict
+        first_course = next(iter(features_dict))
+        first_feats = features_dict[first_course]
+        all_same = all(
+            features_dict[c]["C_vis"] == first_feats["C_vis"] and
+            features_dict[c]["C_prac"] == first_feats["C_prac"] and
+            features_dict[c]["C_struct"] == first_feats["C_struct"]
+            for c in features_dict
+        )
+        if not all_same:
+            return features_dict
+        for c in features_dict:
+            llm_features = self._apply_semantic_fallback(c)
+            if "source_url" in features_dict[c]:
+                llm_features["source_url"] = features_dict[c]["source_url"]
+            if "credit_hours" in features_dict[c]:
+                llm_features["credit_hours"] = features_dict[c]["credit_hours"]
+            features_dict[c] = llm_features
+        return features_dict
 
-    def _process_html_url(self, course, url):
-        scraped = self._scrape_course_page(url)
-        if scraped:
-            self.course_contexts[course] = [{"text": scraped[:GRAPH_EXTRACTION_MAX_CHARS], "source_url": url, "page": None}]
-            f = self._extract_features_from_context(course, scraped)
-            f["source_url"] = url
-            return f
-        return None
-
-    def _process_url(self, course, url, url_type):
-        if not url:
-            return None
-        is_pdf = (url_type == 'pdf') or url.lower().split('?')[0].endswith('.pdf')
-        if is_pdf:
-            path = self._download_pdf(url)
-            if path:
-                with open(path, 'rb') as f:
-                    header = f.read(8)
-                if not header.startswith(b'%PDF'):
-                    self._log(f"{course}: 'PDF' was actually HTML, scraping...")
-                    return self._process_html_url(course, url)
-                vs = build_rag_from_pdf(path, self.embeddings)
-                if vs:
-                    docs = vs.similarity_search(
-                        f"Course {course} description objectives outline credit hours", k=5)
-                    ctx = "\n".join([d.page_content for d in docs])
-                    self.course_contexts[course] = [{"text": d.page_content[:4000], "source_url": self._last_success_url or url, "page": d.metadata.get("page")} for d in docs]
-                    f = self._extract_features_from_context(course, ctx)
-                    f["source_url"] = self._last_success_url or url
-                    return f
-            self._log(f"{course}: PDF download failed ({url}), trying HTML")
-            return self._process_html_url(course, url)
-        return self._process_html_url(course, url)
-
-    def run(self, country, degree, courses, university=None):
+    def run(self, country: str, degree: str, courses: List[str], university: str = None):
         try:
             for c in courses:
-                self._log(f"--- Processing '{c}' ---")
+                url = None
+                url_type = None
                 if university:
-                    res = self._search_university_domain(c, degree, university, country)
-                    if res:
-                        url, url_type = res
-                        self._log(f"{c}: university search → {url_type} {url[:80]}")
-                        f = self._process_url(c, url, url_type)
-                        if f:
-                            self.course_features[c] = f
-                            self._log(f"{c}: SUCCESS (university)")
+                    result = self._search_university_domain(c, degree, university, country)
+                    if result:
+                        url, url_type = result
+                if url:
+                    if url_type == 'pdf':
+                        pdf_path = self._download_pdf(url)
+                        if pdf_path:
+                            vectorstore = self._build_rag_from_pdf(pdf_path)
+                            if vectorstore:
+                                docs = vectorstore.similarity_search(f"Course {c} description objectives outline credit hours", k=5)
+                                context = "\n".join([d.page_content for d in docs])
+                                features = self._extract_features_from_context(c, context)
+                                features["source_url"] = self._last_success_url if self._last_success_url else url
+                                self.course_features[c] = features
+                                continue
+                    else:  # html
+                        scraped_text = self._scrape_course_page(url)
+                        if scraped_text:
+                            features = self._extract_features_from_context(c, scraped_text)
+                            features["source_url"] = f"Scraped from {url}"  # <-- This is the prefix we need to clean later
+                            self.course_features[c] = features
                             continue
-                    else:
-                        self._log(f"{c}: no university-domain result")
-
                 pdf_url = self._search_course_outline(c, degree, country, university)
                 if pdf_url:
-                    self._log(f"{c}: country PDF → {pdf_url[:80]}")
-                    f = self._process_url(c, pdf_url, 'pdf')
-                    if f:
-                        self.course_features[c] = f
-                        self._log(f"{c}: SUCCESS (country PDF)")
-                        continue
-
-                try:
-                    with DDGS() as ddgs:
-                        for r in list(ddgs.text(f"{c} syllabus filetype:pdf", max_results=3)):
-                            url = (r.get('href') or '').strip()
-                            if not url or '.pdf' not in url.lower():
-                                continue
-                            self._log(f"{c}: generic PDF → {url[:80]}")
-                            f = self._process_url(c, url, 'pdf')
-                            if f:
-                                self.course_features[c] = f
-                                self._log(f"{c}: SUCCESS (generic PDF)")
-                                break
-                except Exception as e:
-                    self._log(f"{c}: generic search error: {e}")
-
+                    pdf_path = self._download_pdf(pdf_url)
+                    if pdf_path:
+                        vectorstore = self._build_rag_from_pdf(pdf_path)
+                        if vectorstore:
+                            docs = vectorstore.similarity_search(f"Course {c} description objectives outline credit hours", k=5)
+                            context = "\n".join([d.page_content for d in docs])
+                            features = self._extract_features_from_context(c, context)
+                            features["source_url"] = self._last_success_url if self._last_success_url else pdf_url
+                            self.course_features[c] = features
+                            continue
                 if c not in self.course_features:
-                    self._log(f"{c}: FALLBACK semantic")
-                    f = self._apply_semantic_fallback(c)
-                    f["source_url"] = "Semantic estimation (no content found)"
-                    self.course_features[c] = f
-
+                    try:
+                        with DDGS() as ddgs:
+                            query = f"{c} syllabus filetype:pdf"
+                            results = list(ddgs.text(query, max_results=3))
+                            for r in results:
+                                url = r.get('href', '')
+                                if '.pdf' in url.lower():
+                                    pdf_path = self._download_pdf(url)
+                                    if pdf_path:
+                                        vectorstore = self._build_rag_from_pdf(pdf_path)
+                                        if vectorstore:
+                                            docs = vectorstore.similarity_search(f"Course {c} description objectives outline credit hours", k=5)
+                                            context = "\n".join([d.page_content for d in docs])
+                                            features = self._extract_features_from_context(c, context)
+                                            features["source_url"] = self._last_success_url if self._last_success_url else url
+                                            self.course_features[c] = features
+                                            break
+                    except:
+                        pass
+                if c not in self.course_features:
+                    features = self._apply_semantic_fallback(c)
+                    features["source_url"] = "Semantic estimation (no content found)"
+                    self.course_features[c] = features
             self.course_features = self._ensure_distinct_features(self.course_features)
             self.is_ready = True
         except Exception as e:
             self.error = e
             self.is_ready = True
-            self._log(f"FATAL: {e}")
 
 
 # SECTION 6: FSLSM AGENT
+
 class FSLSMAgent:
     def __init__(self, llm):
         self.llm = llm
         self.answers = []
+        self.name = ""
+        self.rephrase_cache = {}
+
+    def rephrase_question(self, original: str, context: str) -> str:
+        cache_key = original[:50]
+        if cache_key in self.rephrase_cache:
+            return self.rephrase_cache[cache_key]
+        try:
+            prompt = ChatPromptTemplate.from_messages([
+                SystemMessage(content="Rephrase naturally, MUST keep (a) and (b). If uncertain, output original."),
+                HumanMessage(content=f"Context: {context}\nOriginal: {original}")
+            ])
+            chain = prompt | self.llm | StrOutputParser()
+            text = safe_llm_call(chain, {})
+            if "(a)" in text and "(b)" in text:
+                self.rephrase_cache[cache_key] = text
+                return text
+        except:
+            pass
+        self.rephrase_cache[cache_key] = original
+        return original
 
     def compute_profile(self):
-        s = {"ACT_REF": 0, "SEN_INT": 0, "VIS_VER": 0, "SEQ_GLO": 0}
-        for dim, d in self.answers:
-            s[dim] += d
-        visual = max(0.0, min(1.0, (s["VIS_VER"] + 11) / 22.0))
-        sensing = max(0.0, min(1.0, (s["SEN_INT"] + 11) / 22.0))
-        active = max(0.0, min(1.0, (s["ACT_REF"] + 11) / 22.0))
-        glob = max(0.0, min(1.0, (s["SEQ_GLO"] + 11) / 22.0))
-        return {"visual": visual, "sensing": sensing, "active": active, "global": glob,
-                "verbal": 1.0 - visual, "intuitive": 1.0 - sensing,
-                "reflective": 1.0 - active, "sequential": 1.0 - glob}
+        scores = {"ACT_REF":0, "SEN_INT":0, "VIS_VER":0, "SEQ_GLO":0}
+        for dim, delta in self.answers:
+            scores[dim] += delta
+        
+        visual = max(0.0, min(1.0, (scores["VIS_VER"] + 11) / 22.0))
+        sensing = max(0.0, min(1.0, (scores["SEN_INT"] + 11) / 22.0))
+        active = max(0.0, min(1.0, (scores["ACT_REF"] + 11) / 22.0))
+        global_score = max(0.0, min(1.0, (scores["SEQ_GLO"] + 11) / 22.0))
+        
+        verbal = 1.0 - visual
+        intuitive = 1.0 - sensing
+        reflective = 1.0 - active
+        sequential = 1.0 - global_score
+        
+        return {
+            "visual": visual,
+            "sensing": sensing,
+            "active": active,
+            "global": global_score,
+            "verbal": verbal,
+            "intuitive": intuitive,
+            "reflective": reflective,
+            "sequential": sequential
+        }
 
 
-def get_dominant_poles(profile):
-    dims = {
+# SECTION 6.5: DOMINANT POLE HELPER
+
+def get_dominant_poles(profile: Dict) -> Dict[str, Tuple[str, float]]:
+    """
+    For each FSLSM dimension, return the dominant pole (higher score) and its score.
+    Returns a dict mapping the dimension key to (pole_name, score).
+    """
+    dimensions = {
         "Input": ("Visual", profile["visual"], "Verbal", profile["verbal"]),
         "Perception": ("Sensing", profile["sensing"], "Intuitive", profile["intuitive"]),
         "Processing": ("Active", profile["active"], "Reflective", profile["reflective"]),
         "Understanding": ("Global", profile["global"], "Sequential", profile["sequential"])
     }
-    return {d: (p1, s1) if s1 >= s2 else (p2, s2) for d, (p1, s1, p2, s2) in dims.items()}
+    result = {}
+    for dim, (pole1, score1, pole2, score2) in dimensions.items():
+        if score1 >= score2:
+            result[dim] = (pole1, score1)
+        else:
+            result[dim] = (pole2, score2)
+    return result
 
 
-# SECTION 7: ATTENTION- AND PROBABILITY-AWARE MULTI-COURSE GRAPH
+# SECTION 7: VISUALIZATION FUNCTIONS
 
-def build_multi_course_graph(profile, course_features, comparison_results, student_name,
-                             student_country=None, student_university=None):
-    G = nx.DiGraph(graph_name="multi_course_comparison")
-    G.add_node(student_name, type="student", id=f"student::{student_name}")
-    poles = ["Visual", "Sensing", "Active", "Global"]
-    pole_profile = {"Visual": "visual", "Sensing": "sensing", "Active": "active", "Global": "global"}
-    dom = get_dominant_poles(profile)
-    pole_group = {"Visual": "Input", "Sensing": "Perception", "Active": "Processing", "Global": "Understanding"}
-    for pole in poles:
-        score = _safe_float(profile.get(pole_profile[pole], 0.5))
-        label, strength = dom[pole_group[pole]]
-        G.add_node(pole, type="fslsm", id=f"fslsm::{pole}", score=score,
-                   display_label=f"{label} ({strength:.2f})")
-        G.add_edge(student_name, pole, relation="PREFERS", probability=score,
-                   confidence=1.0, attention_weight=max(score, 0.01),
-                   evidence="44-item FSLSM questionnaire", style="solid")
-
-    source_colors = {"regional": "#2E8B57", "international": "#2878B5", "semantic": "#B8860B"}
-    best_by_ite = max(comparison_results, key=lambda c: comparison_results[c].get("ite", -1e9)) if comparison_results else None
-    for cname, feats in course_features.items():
-        src_type, src_label = detect_course_source(feats.get("source_url", "Unknown"),
-                                                    student_country or "Other", student_university)
-        result = comparison_results.get(cname, {})
-        G.add_node(cname, type="course", id=f"course::{cname}",
-                   source_type=src_type, source_label=src_label,
-                   color=source_colors.get(src_type, "#777777"),
-                   predicted_grade=_safe_float(result.get("predicted_grade", 0.5)),
-                   ite=_safe_float(result.get("ite", 0.0)),
-                   recommended=(cname == best_by_ite))
-        matches = result.get("matches") or calculate_course_matches(profile, feats)
-        match_probs = result.get("match_probabilities", {})
-        for pole in poles:
-            raw_match = _safe_float(matches.get(pole, 0.0))
-            probability = _safe_float(match_probs.get(pole, raw_match))
-            G.add_edge(pole, cname, relation="MATCHES", probability=probability,
-                       compatibility=raw_match, confidence=0.75,
-                       attention_weight=max(probability, 0.01),
-                       evidence="FSLSM profile × extracted course feature",
-                       ite=_safe_float(result.get("ite", 0.0)),
-                       is_recommended_path=(cname == best_by_ite))
-    personalization = {student_name: 1.0}
-    for pole in poles:
-        personalization[pole] = max(0.05, _safe_float(profile.get(pole.lower(), 0.5)))
-    add_attention_scores(G, personalization=personalization)
-    return G
-
-
-def visualize_multi_course_graph(profile, course_features, comparison_results, student_name,
-                                  student_country=None, student_university=None,
-                                  graph=None, return_graph=False):
-    G = graph or build_multi_course_graph(profile, course_features, comparison_results,
-                                          student_name, student_country, student_university)
-    node_types = nx.get_node_attributes(G, "type")
-    poles = [n for n, t in node_types.items() if t == "fslsm"]
-    courses = [n for n, t in node_types.items() if t == "course"]
+def visualize_multi_course_graph(profile, course_features, comparison_results, student_name, 
+                                  student_country=None, student_university=None):
+    G = nx.Graph()
+    G.add_node(student_name, type="student")
+    
+    # Get dominant poles
+    dominant = get_dominant_poles(profile)
+    
+    # Display labels for pole nodes (showing dominant pole)
+    display_labels = {
+        "Visual": f"{dominant['Input'][0]} ({dominant['Input'][1]:.2f})",
+        "Sensing": f"{dominant['Perception'][0]} ({dominant['Perception'][1]:.2f})",
+        "Active": f"{dominant['Processing'][0]} ({dominant['Processing'][1]:.2f})",
+        "Global": f"{dominant['Understanding'][0]} ({dominant['Understanding'][1]:.2f})"
+    }
+    
+    # Actual first-pole scores for edge calculations
+    pole_scores = {
+        "Visual": profile["visual"],
+        "Sensing": profile["sensing"],
+        "Active": profile["active"],
+        "Global": profile["global"]
+    }
+    
+    # Add pole nodes with display labels
+    for pole, label in display_labels.items():
+        G.add_node(pole, type="pole", score=pole_scores[pole], label=label)
+        G.add_edge(student_name, pole, weight=pole_scores[pole], style="solid", color="gray")
+    
+    # Course colors based on source type
+    source_colors = {
+        "regional": "#2ECC71",
+        "international": "#3498DB",
+        "semantic": "#F1C40F"
+    }
+    
+    course_color_map = {}
+    for idx, (course_name, features) in enumerate(course_features.items()):
+        source_url = features.get('source_url', 'Unknown')
+        source_type, _ = detect_course_source(source_url, student_country or "Other", student_university)
+        color = source_colors.get(source_type, "#FF5722")
+        course_color_map[course_name] = color
+        G.add_node(course_name, type="course", color=color)
+        
+        # Connect every course to every pole with a match score (threshold lowered to 0.01)
+        pole_to_feature = {"Visual": "C_vis", "Sensing": "C_prac", "Global": "C_struct"}
+        # Also add Active pole connection (use profile's active score and course's structure as proxy)
+        for pole, feature_key in pole_to_feature.items():
+            if feature_key in features:
+                match_score = profile.get(pole.lower(), 0.5) * features[feature_key]
+                if match_score > 0.01:  # lowered threshold to show all connections
+                    G.add_edge(pole, course_name, weight=match_score, style="dashed", color=color)
+        # Add Active pole connection (using average of other features or direct)
+        active_score = profile.get("active", 0.5) * 0.5  # placeholder
+        if active_score > 0.01:
+            G.add_edge("Active", course_name, weight=active_score, style="dashed", color=color)
+    
+    # Positioning
     pos = {student_name: (0, 0)}
-    for i, pole in enumerate(poles):
-        angle = 2 * np.pi * i / max(1, len(poles))
-        pos[pole] = (1.5 * np.cos(angle), 1.5 * np.sin(angle))
-    for i, course in enumerate(courses):
-        angle = 2 * np.pi * i / max(1, len(courses)) + np.pi / max(1, len(courses))
-        pos[course] = (3.5 * np.cos(angle), 3.5 * np.sin(angle))
-
-    fig, ax = plt.subplots(figsize=(17, 12), facecolor="white")
-    ax.set_facecolor("white")
-    nx.draw_networkx_edges(G, pos, arrows=True, arrowsize=18, width=1.4,
-                           edge_color="#9AA4AE", alpha=0.65, connectionstyle="arc3,rad=0.04", ax=ax)
-    nx.draw_networkx_nodes(G, pos, nodelist=[student_name], node_size=3900,
-                           node_color="#B9E3D0", edgecolors="#287653", linewidths=2.2, ax=ax)
-    if poles:
-        sizes = [2100 + 5000 * G.nodes[n].get("attention", 0) for n in poles]
-        nx.draw_networkx_nodes(G, pos, nodelist=poles, node_size=sizes,
-                               node_color="#E9DDF4", edgecolors="#79549A", linewidths=1.8, ax=ax)
-    if courses:
-        sizes = [2300 + 6500 * G.nodes[n].get("attention", 0) for n in courses]
-        colors = [G.nodes[n].get("color", "#6FA8DC") for n in courses]
-        edges = ["#C65B42" if G.nodes[n].get("recommended") else "#477A9E" for n in courses]
-        nx.draw_networkx_nodes(G, pos, nodelist=courses, node_size=sizes,
-                               node_color=colors, edgecolors=edges, linewidths=2.2, ax=ax)
-    labels = {student_name: f"{student_name}\nStudent"}
-    for n in poles:
-        labels[n] = f"{G.nodes[n].get('display_label', n)}\nA={G.nodes[n].get('attention', 0):.3f}"
-    for n in courses:
-        labels[n] = f"{n}\nITE={G.nodes[n].get('ite', 0):+.4f}\nA={G.nodes[n].get('attention', 0):.3f}"
-    nx.draw_networkx_labels(G, pos, labels=labels, font_size=9, font_weight="bold", ax=ax)
-    edge_labels = {(u, v): f"p={d.get('probability', 0):.2f} | a={d.get('attention', 0):.3f}"
-                   for u, v, d in G.edges(data=True)}
-    nx.draw_networkx_edge_labels(G, pos, edge_labels=edge_labels, font_size=7,
-                                 label_pos=0.52, rotate=False, ax=ax)
-    legend = [Line2D([0], [0], marker="o", color="w", label="Student", markerfacecolor="#B9E3D0", markersize=13),
-              Line2D([0], [0], marker="o", color="w", label="FSLSM dimension", markerfacecolor="#E9DDF4", markersize=13),
-              Line2D([0], [0], marker="o", color="w", label="Course", markerfacecolor="#6FA8DC", markersize=13),
-              Line2D([0], [0], color="#9AA4AE", lw=2, label="Directed relationship")]
-    ax.legend(handles=legend, loc="upper left", bbox_to_anchor=(1.0, 1.0), fontsize=9)
-    ax.set_title("Multi-Course Cognitive Graph | Node size = propagated attention\n"
-                 "Edge p = relative compatibility probability; a = propagated edge attention",
-                 fontsize=13, pad=18)
+    pole_names = ["Visual", "Sensing", "Active", "Global"]
+    num_poles = len(pole_names)
+    angles = np.linspace(0, 2 * np.pi, num_poles, endpoint=False)
+    for i, pole in enumerate(pole_names):
+        pos[pole] = (1.0 * np.cos(angles[i]), 1.0 * np.sin(angles[i]))
+    num_courses = len(course_features)
+    if num_courses > 0:
+        course_angles = np.linspace(0, 2 * np.pi, num_courses, endpoint=False)
+        for i, course in enumerate(course_features.keys()):
+            pos[course] = (2.2 * np.cos(course_angles[i]), 2.2 * np.sin(course_angles[i]))
+    
+    fig, ax = plt.subplots(figsize=(18, 14))
+    
+    nx.draw_networkx_nodes(G, pos, nodelist=[student_name], node_color="#2E7D32", node_size=3500, edgecolors="black", linewidths=2, ax=ax)
+    pole_nodes = [n for n in G.nodes if G.nodes[n].get("type") == "pole"]
+    nx.draw_networkx_nodes(G, pos, nodelist=pole_nodes, node_color="#5D6D7E", node_size=2200, edgecolors="black", linewidths=1.5, ax=ax)
+    course_nodes = [n for n in G.nodes if G.nodes[n].get("type") == "course"]
+    course_colors_list = [G.nodes[n].get("color", "#FF5722") for n in course_nodes]
+    nx.draw_networkx_nodes(G, pos, nodelist=course_nodes, node_color=course_colors_list, node_size=2500, edgecolors="black", linewidths=2, alpha=0.9, ax=ax)
+    
+    solid_edges = [(u, v) for u, v, d in G.edges(data=True) if d.get("style") == "solid"]
+    if solid_edges:
+        nx.draw_networkx_edges(G, pos, edgelist=solid_edges, width=2.0, alpha=0.6, edge_color="gray", ax=ax)
+    dashed_edges = [(u, v) for u, v, d in G.edges(data=True) if d.get("style") == "dashed"]
+    if dashed_edges:
+        for u, v in dashed_edges:
+            color = G[u][v].get("color", "black")
+            nx.draw_networkx_edges(G, pos, edgelist=[(u, v)], width=2.0, alpha=0.9, edge_color=color, style="dashed", ax=ax)
+    
+    # Draw node labels with custom labels
+    node_labels = {}
+    for node in G.nodes:
+        if node == student_name:
+            node_labels[node] = student_name
+        elif G.nodes[node].get("type") == "pole":
+            node_labels[node] = G.nodes[node].get("label", node)
+        else:
+            node_labels[node] = node
+    nx.draw_networkx_labels(G, pos, labels=node_labels, font_size=10, font_weight="bold", ax=ax)
+    
+    # Edge labels
+    edge_labels = {}
+    for u, v in dashed_edges:
+        weight = G[u][v].get("weight", 0)
+        if weight > 0.01:  # show even small weights
+            edge_labels[(u, v)] = f"{weight:.2f}"
+    nx.draw_networkx_edge_labels(G, pos, edge_labels=edge_labels, font_size=8, label_pos=0.5, rotate=False, ax=ax)
+    
+    # Add pole scores as text below each pole node
+    for pole, score in pole_scores.items():
+        x, y = pos[pole]
+        ax.text(x, y - 0.18, f"{score:.2f}", fontsize=8, ha='center', va='center', color='black', fontweight='bold',
+                bbox=dict(facecolor='white', alpha=0.7, edgecolor='none', pad=1))
+    
+    # Legend
+    legend_elements = [
+        Line2D([0], [0], marker='o', color='w', label='Student', markerfacecolor='#2E7D32', markersize=15),
+        Line2D([0], [0], marker='o', color='w', label='FSLSM Poles', markerfacecolor='#5D6D7E', markersize=15),
+    ]
+    for course, color in course_color_map.items():
+        ite_val = comparison_results.get(course, {}).get("ite", 0)
+        credit = course_features.get(course, {}).get("credit_hours", "N/A")
+        legend_elements.append(
+            Line2D([0], [0], color=color, lw=4, linestyle='--',
+                   label=f"{course} (ITE: {ite_val:+.3f}, Credits: {credit})")
+        )
+    legend_elements.extend([
+        Line2D([0], [0], color=source_colors["regional"], lw=4, linestyle='--',
+               label='Regional Course (Student\'s Country/University)'),
+        Line2D([0], [0], color=source_colors["international"], lw=4, linestyle='--',
+               label='International Course (Global Platform/Foreign University)'),
+        Line2D([0], [0], color=source_colors["semantic"], lw=4, linestyle='--',
+               label='Semantic Estimation (No Syllabus Found)'),
+    ])
+    ax.legend(handles=legend_elements, loc='upper left', bbox_to_anchor=(1, 1), fontsize=9)
+    ax.set_title(f"Multi-Course Cognitive Overlay: {student_name}\n(Edge weights = Causal Match Strength | Scores shown on poles | Green=Regional, Blue=International, Yellow=Semantic)", fontsize=13, pad=20)
     ax.axis("off")
     plt.tight_layout()
-    return (fig, G) if return_graph else fig
+    return fig
 
 
-# SECTION 8: COGNITIVE GRAPH, GRAPHRAG EXTRACTION AND REASONING
-def retrieve_contextual_subgraph(graph, seed_nodes, max_hops=2, top_k=12):
-    """Retrieve a compact multi-hop context around seed nodes using attention and relation confidence."""
-    seeds = [node for node in seed_nodes if node in graph]
-    visited = set(seeds)
-    frontier = set(seeds)
-    for _ in range(max(0, int(max_hops))):
-        next_frontier = set()
-        for node in frontier:
-            next_frontier.update(graph.successors(node))
-            next_frontier.update(graph.predecessors(node))
-        next_frontier -= visited
-        visited.update(next_frontier)
-        frontier = next_frontier
-        if not frontier:
-            break
-    scored = []
-    for node in visited:
-        if node in seeds:
-            continue
-        incident = list(graph.in_edges(node, data=True)) + list(graph.out_edges(node, data=True))
-        rel_conf = max([_safe_float(d.get("confidence", d.get("probability", 0.5))) for _, _, d in incident] or [0.0])
-        score = _safe_float(graph.nodes[node].get("attention", 0.0)) * (0.5 + 0.5 * rel_conf)
-        scored.append((node, score))
-    ranked = sorted(scored, key=lambda x: x[1], reverse=True)[:max(0, top_k)]
-    selected = set(seeds + [n for n, _ in ranked])
-    return graph.subgraph(selected).copy(), ranked
+# SECTION 8: CORE REASONING ENGINE
+
+def iterative_reasoning_step(V, E, X, a, profile, course_features, concepts, best_course, step_num,
+                             initial_a=None, course_names=None):
+    frontier = [node for node in V if a.get(node, 0) > 0.05 and node not in ['Student', 'Context']]
+    
+    for node in frontier:
+        if node in ['Visual', 'Sensing', 'Active', 'Global']:
+            for course in course_features.keys():
+                if not any(e[0] == node and e[1] == course for e in E):
+                    prob = profile.get(node.lower(), 0.5) * 0.5
+                    E.append((node, course, prob))
+        if node == best_course:
+            for concept in concepts:
+                if not any(e[0] == node and e[1] == concept for e in E):
+                    prob = 0.5 + 0.2 * np.random.randn()
+                    E.append((node, concept, prob))
+    
+    for node in V:
+        if node in X:
+            arr = np.array(X[node])
+            updated = arr * 0.9 + 0.1 * np.random.randn(len(arr))
+            X[node] = np.clip(updated, 0, 1).tolist()
+    
+    new_a = {node: 0.01 for node in V}
+    for u, v, p in E:
+        if v in new_a:
+            new_a[v] += p
+    
+    if initial_a is not None and course_names is not None:
+        alpha = 0.7
+        for node in new_a:
+            if node in course_names:
+                new_a[node] = alpha * initial_a.get(node, 0) + (1 - alpha) * new_a[node]
+    
+    total = sum(new_a.values())
+    if total > 0:
+        for node in new_a:
+            new_a[node] /= total
+    
+    a = new_a
+    trace = f"  Step {step_num}: Expanded {len(frontier)} frontier nodes, attention rebalanced (alpha={alpha if initial_a else 'disabled'})."
+    return V, E, X, a, trace
 
 
 @dataclass
@@ -1178,1054 +1172,1106 @@ class CognitiveGraph:
     degree: str = None
     semester: str = None
     university: str = None
-    node_metadata: Dict[str, Dict] = field(default_factory=dict)
-    source_evidence: List[Dict] = field(default_factory=list)
 
-    def add_reasoning_step(self, step):
+    def add_reasoning_step(self, step: str):
         self.reasoning_trace.append(step)
-
-    def to_networkx(self):
-        graph = nx.DiGraph(graph_name="comprehensive_cognitive_graph")
-        for node in self.V:
-            attrs = dict(self.node_metadata.get(node, {}))
-            attrs["attention"] = _safe_float(self.a.get(node, 0.0))
-            attrs.setdefault("id", f"{attrs.get('type', 'node')}::{node}")
-            graph.add_node(node, **attrs)
-        for edge in self.E:
-            source, target = edge.get("from"), edge.get("to")
-            if source in graph and target in graph:
-                attrs = {k: v for k, v in edge.items() if k not in ("from", "to")}
-                attrs.setdefault("relation", "RELATED_TO")
-                attrs.setdefault("probability", _safe_float(attrs.get("prob", 0.5)))
-                attrs.setdefault("attention_weight", max(0.01, attrs["probability"]))
-                graph.add_edge(source, target, **attrs)
-        return graph
-
-
-def _parse_json_payload(raw):
-    if isinstance(raw, (dict, list)):
-        return raw
-    cleaned = re.sub(r"```(?:json)?\s*", "", str(raw), flags=re.I).replace("```", "").strip()
-    match = re.search(r"(\{.*\}|\[.*\])", cleaned, re.S)
-    if not match:
-        raise ValueError("No JSON payload returned")
-    return json.loads(match.group(1))
-
-
-def extract_graph_triples(llm, course_name, chunks, max_triples=12):
-    """Extract evidence-grounded triples from retrieved syllabus chunks."""
-    if llm is None or not chunks:
-        return []
-    context = "\n\n".join(c.get("text", "") for c in chunks)
-    context = context[:GRAPH_EXTRACTION_MAX_CHARS]
-    prompt = ChatPromptTemplate.from_messages([
-        SystemMessage(content=(
-            "Extract a small evidence-grounded knowledge graph from the supplied course text. "
-            "Return strict JSON with key 'triples', an array of objects containing: "
-            "subject, subject_type, relation, object, object_type, confidence, evidence. "
-            "Use short entity names, uppercase snake-case relation labels, confidence between 0 and 1, "
-            "and an exact short evidence quote from the text. Do not invent facts. Maximum 12 triples."
-        )),
-        HumanMessage(content=f"Course: {course_name}\nSOURCE TEXT:\n{context}")
-    ])
-    try:
-        raw = safe_llm_call(prompt | llm | StrOutputParser(), {})
-        payload = _parse_json_payload(raw)
-        triples = payload.get("triples", []) if isinstance(payload, dict) else payload
-        valid = []
-        for item in triples[:max_triples]:
-            if not isinstance(item, dict):
-                continue
-            subject = str(item.get("subject", "")).strip()
-            obj = str(item.get("object", "")).strip()
-            relation = re.sub(r"[^A-Z0-9_]+", "_", str(item.get("relation", "RELATED_TO")).upper()).strip("_")
-            evidence = str(item.get("evidence", "")).strip()
-            if not subject or not obj or not evidence:
-                continue
-            # Require the evidence quote to occur in retrieved text (case-insensitive).
-            if evidence.lower() not in context.lower():
-                continue
-            valid.append({
-                "subject": subject, "subject_type": str(item.get("subject_type", "Entity")),
-                "relation": relation or "RELATED_TO", "object": obj,
-                "object_type": str(item.get("object_type", "Concept")),
-                "confidence": min(1.0, max(0.0, _safe_float(item.get("confidence", 0.5), 0.5))),
-                "evidence": evidence,
-            })
-        return valid
-    except Exception:
-        return []
 
 
 def generate_comparative_cognitive_graph(student_name, profile, courses, course_features,
                                          comparison_results, best_course, country=None,
                                          degree=None, semester=None, university=None,
-                                         n_steps=3, llm=None, course_contexts=None):
-    cg = CognitiveGraph(V=[], E=[], X={}, a={}, best_course=best_course,
-                        student_name=student_name, country=country, degree=degree,
-                        semester=semester, university=university)
+                                         n_steps=3, llm=None):
+    cg = CognitiveGraph(
+        V=[student_name],
+        E=[],
+        X={student_name: [profile["visual"], profile["sensing"], profile["active"], profile["global"]]},
+        a={student_name: 1.0},
+        best_course=best_course,
+        student_name=student_name,
+        country=country,
+        degree=degree,
+        semester=semester,
+        university=university
+    )
+    cg.add_reasoning_step("System 1: Expanding context from student profile")
+    cg.add_reasoning_step(f"  Profile: Visual={profile['visual']:.2f}, Sensing={profile['sensing']:.2f}, Active={profile['active']:.2f}, Global={profile['global']:.2f}")
 
-    def add_node(name, node_type, **metadata):
-        if name not in cg.V:
-            cg.V.append(name)
-        cg.node_metadata[name] = {"type": node_type, **metadata}
-        cg.X.setdefault(name, [0.0, 0.0, 0.0, 0.0])
-        cg.a.setdefault(name, 0.0)
+    context_nodes = []
+    if country:
+        cg.V.append(country)
+        cg.X[country] = [0.5, 0.5, 0.5, 0.5]
+        cg.a[country] = 0.0
+        context_nodes.append(country)
+    if degree:
+        cg.V.append(degree)
+        cg.X[degree] = [0.5, 0.5, 0.5, 0.5]
+        cg.a[degree] = 0.0
+        context_nodes.append(degree)
+    if semester:
+        year_node = f"Year: {semester}"
+        cg.V.append(year_node)
+        cg.X[year_node] = [0.5, 0.5, 0.5, 0.5]
+        cg.a[year_node] = 0.0
+        context_nodes.append(year_node)
+    if university:
+        cg.V.append(university)
+        cg.X[university] = [0.5, 0.5, 0.5, 0.5]
+        cg.a[university] = 0.0
+        context_nodes.append(university)
+    cg.add_reasoning_step(f"  Context: {', '.join(context_nodes) if context_nodes else 'None'}")
 
-    def add_edge(source, target, relation, probability, confidence=1.0,
-                 evidence="", attention_weight=None, **metadata):
-        probability = min(1.0, max(0.0, _safe_float(probability, 0.5)))
-        cg.E.append({"from": source, "to": target, "relation": relation,
-                     "probability": probability, "prob": probability,
-                     "confidence": min(1.0, max(0.0, _safe_float(confidence, 1.0))),
-                     "attention_weight": max(0.001, _safe_float(attention_weight, probability)),
-                     "evidence": evidence, **metadata})
-
-    add_node(student_name, "student", id=f"student::{student_name}")
-    cg.X[student_name] = [_safe_float(profile.get(k, 0.5)) for k in ("visual", "sensing", "active", "global")]
-    cg.add_reasoning_step("System 1: Student profile and contextual graph initialization.")
-
-    contexts = [country, degree, f"Academic year {semester}" if semester else None, university]
-    for value in contexts:
-        if value:
-            add_node(value, "context", id=f"context::{value}")
-            add_edge(student_name, value, "HAS_CONTEXT", 0.98, evidence="User-provided assessment context")
+    for ctx in context_nodes:
+        cg.E.append({"from": student_name, "to": ctx, "relation": "has_context", "prob": 0.9, "is_recommended_path": True})
+        cg.a[ctx] = 0.3
+    cg.add_reasoning_step(f"  Connected {student_name} to {len(context_nodes)} context nodes")
 
     poles = ["Visual", "Sensing", "Active", "Global"]
+    pole_scores = {
+        "Visual": profile["visual"],
+        "Sensing": profile["sensing"],
+        "Active": profile["active"],
+        "Global": profile["global"]
+    }
     for pole in poles:
-        score = _safe_float(profile.get(pole.lower(), 0.5))
-        add_node(pole, "fslsm_dimension", score=score, id=f"fslsm::{pole}")
-        add_edge(student_name, pole, "PREFERS", score, evidence="44-item FSLSM questionnaire")
+        cg.V.append(pole)
+        cg.X[pole] = [pole_scores[pole], 0, 0, 0]
+        cg.a[pole] = 0.0
+    cg.add_reasoning_step(f"  Added {len(poles)} FSLSM poles")
 
-    # Course nodes and compatibility relations. The ITE is retained as a separate causal field.
+    for pole in poles:
+        edge_prob = pole_scores[pole]
+        cg.E.append({"from": student_name, "to": pole, "relation": "has_preference", "prob": edge_prob, "is_recommended_path": True})
+        cg.a[pole] = edge_prob * 0.3
+    cg.add_reasoning_step(f"  Connected {student_name} to {len(poles)} FSLSM poles")
+
     for course in courses:
-        feats = course_features.get(course, {})
-        result = comparison_results.get(course, {})
-        add_node(course, "course", id=f"course::{course}",
-                 predicted_grade=_safe_float(result.get("predicted_grade", 0.5)),
-                 ite=_safe_float(result.get("ite", 0.0)),
-                 recommended=(course == best_course), source_url=str(feats.get("source_url", "")))
-        matches = result.get("matches") or calculate_course_matches(profile, feats)
-        probabilities = result.get("match_probabilities", {})
+        cg.V.append(course)
+        cg.X[course] = [
+            comparison_results[course].get("predicted_grade", 0.5),
+            comparison_results[course].get("ite", 0),
+            course_features[course].get("C_vis", 0.5),
+            course_features[course].get("C_prac", 0.5)
+        ]
+        cg.a[course] = 0.0
+    cg.add_reasoning_step(f"  Found {len(courses)} candidate courses: {', '.join(courses)}")
+
+    for course in courses:
+        matches = comparison_results[course].get("matches", {})
+        is_best = (course == best_course)
+        for ctx in context_nodes:
+            cg.E.append({"from": ctx, "to": course, "relation": "offers_course", "prob": 0.5,
+                         "is_recommended_path": is_best, "ite": comparison_results[course].get("ite", 0)})
+            cg.a[course] += 0.05
         for pole in poles:
-            raw = _safe_float(matches.get(pole, 0.0))
-            prob = _safe_float(probabilities.get(pole, raw))
-            add_edge(pole, course, "MATCHES", prob, confidence=0.75,
-                     evidence="FSLSM questionnaire × course pedagogical feature",
-                     compatibility=raw, ite=_safe_float(result.get("ite", 0.0)),
-                     is_recommended_path=(course == best_course))
-        for context in [x for x in contexts if x]:
-            add_edge(context, course, "CONTEXTUALIZES", 0.65, confidence=0.6,
-                     evidence="Assessment context; not a claim of institutional offering")
+            match_score = matches.get(pole, 0.0)
+            edge_prob = min(0.95, max(0.05, match_score))
+            cg.E.append({"from": pole, "to": course, "relation": "matches", "prob": edge_prob,
+                         "is_recommended_path": is_best, "ite": comparison_results[course].get("ite", 0)})
+            cg.a[course] += edge_prob * 0.1
+    cg.add_reasoning_step(f"  Added {len(courses) * (len(context_nodes) + len(poles))} edges to courses")
 
-    # Course concepts and evidence-bearing document/chunk nodes.
-    for course in courses:
-        chunks = (course_contexts or {}).get(course, [])
-        if not chunks:
-            continue
-        for idx, chunk in enumerate(chunks[:8]):
-            text_content = str(chunk.get("text", "")).strip()
-            if not text_content:
-                continue
-            source_url = str(chunk.get("source_url", course_features.get(course, {}).get("source_url", "")))
-            doc_key = hashlib.sha1(f"{course}|{source_url}".encode()).hexdigest()[:12]
-            doc_node = f"Document::{doc_key}"
-            chunk_node = f"Chunk::{doc_key}::{idx}"
-            add_node(doc_node, "document", id=f"document::{doc_key}", title=f"{course} source", source_url=source_url)
-            add_node(chunk_node, "chunk", id=f"chunk::{doc_key}::{idx}",
-                     source_url=source_url, page=chunk.get("page"), text_preview=text_content[:240])
-            add_edge(course, doc_node, "HAS_SOURCE_DOCUMENT", 0.95, evidence=source_url)
-            add_edge(doc_node, chunk_node, "CONTAINS_CHUNK", 1.0, evidence="Retrieved document chunk")
-            cg.source_evidence.append({"course": course, "document": doc_node,
-                                       "chunk": chunk_node, "source_url": source_url,
-                                       "page": chunk.get("page"), "text": text_content})
+    sorted_courses = sorted(comparison_results.items(), key=lambda x: x[1]["ite"], reverse=True)
+    cg.add_reasoning_step("System 2: Comparing ITE values")
+    for course, data in sorted_courses:
+        ite = data["ite"]
+        cg.add_reasoning_step(f"  {course}: ITE = {ite:.3f}")
+    cg.add_reasoning_step(f"  Best course identified: {best_course} (ITE = {comparison_results[best_course]['ite']:.3f})")
 
-        triples = extract_graph_triples(llm, course, chunks)
-        for triple_idx, triple in enumerate(triples):
-            subject = triple["subject"]
-            obj = triple["object"]
-            subject_node = f"Entity::{subject}"
-            object_node = f"{triple['object_type']}::{obj}"
-            evidence = triple["evidence"]
-            add_node(subject_node, "entity", id=f"entity::{subject}", name=subject,
-                     entity_type=triple["subject_type"])
-            add_node(object_node, "entity" if triple["object_type"].lower() == "entity" else "concept",
-                     id=f"concept::{obj}", name=obj, entity_type=triple["object_type"])
-            add_edge(course, subject_node, "COVERS_ENTITY", triple["confidence"],
-                     confidence=triple["confidence"], evidence=evidence)
-            add_edge(subject_node, object_node, triple["relation"], triple["confidence"],
-                     confidence=triple["confidence"], evidence=evidence,
-                     source_course=course, extraction_method="LLM evidence-grounded triple extraction")
-            # Link entity/concept back to the exact chunk that supports the extracted fact.
-            matching_chunk = next((x for x in cg.source_evidence if x["course"] == course and evidence.lower() in x["text"].lower()), None)
-            if matching_chunk:
-                add_edge(matching_chunk["chunk"], subject_node, "MENTIONS", triple["confidence"],
-                         confidence=triple["confidence"], evidence=evidence)
+    cg.add_reasoning_step(f"Expanding '{best_course}' to show reasoning path")
 
-    # Maintain the existing four-concept fallback when no source chunks were available.
-    if not any(cg.node_metadata.get(n, {}).get("type") == "concept" for n in cg.V):
-        fallback_concepts = ["Core Concepts", "Applications", "Implementation", "Advanced Topics"]
-        if llm is not None:
-            try:
-                prompt = ChatPromptTemplate.from_messages([
-                    SystemMessage(content="List exactly 4 core topics for this university course. Output ONLY a JSON list of strings."),
-                    HumanMessage(content=f"Course: {best_course}")])
-                fallback_concepts = _parse_json_payload(safe_llm_call(prompt | llm | StrOutputParser(), {}))
-                if not isinstance(fallback_concepts, list):
-                    raise ValueError("Expected a list")
-            except Exception:
-                fallback_concepts = ["Core Concepts", "Applications", "Implementation", "Advanced Topics"]
-        for concept in fallback_concepts[:4]:
-            add_node(concept, "concept", id=f"concept::{concept}", evidence_status="LLM topic suggestion; no retrieved chunk evidence")
-            add_edge(best_course, concept, "SUGGESTED_TOPIC", 0.5, confidence=0.35,
-                     evidence="LLM-generated topic suggestion; not source-verified")
+    concepts = []
+    if llm is not None:
+        try:
+            concept_prompt = ChatPromptTemplate.from_messages([
+                SystemMessage(content="You are a curriculum expert. List exactly 4 core topics for this university course. Output ONLY a JSON list of strings."),
+                HumanMessage(content=f"Course: {best_course}")
+            ])
+            concept_chain = concept_prompt | llm | StrOutputParser()
+            concept_response = safe_llm_call(concept_chain, {})
+            concept_response = re.sub(r'```json\s*', '', concept_response)
+            concept_response = re.sub(r'```\s*', '', concept_response)
+            concepts = json.loads(concept_response)
+            if not isinstance(concepts, list) or len(concepts) < 2:
+                concepts = ["Core Concepts", "Applications", "Implementation", "Advanced Topics"]
+        except Exception:
+            concepts = ["Core Concepts", "Applications", "Implementation", "Advanced Topics"]
+    else:
+        concepts = ["Core Concepts", "Applications", "Implementation", "Advanced Topics"]
+    
+    if len(concepts) < 4:
+        fallback = ["Core Concepts", "Applications", "Implementation", "Advanced Topics"]
+        concepts = concepts + fallback[:4-len(concepts)]
+    elif len(concepts) > 4:
+        concepts = concepts[:4]
 
-    # Attention is calculated on the directed typed graph, not by random feature perturbation.
-    graph = cg.to_networkx()
-    personalization = {student_name: 1.0, best_course: 0.5}
+    for c in concepts:
+        cg.V.append(c)
+        cg.X[c] = [0.0] * 4
+        cg.a[c] = 0.0
+
+    for concept in concepts:
+        concept_lower = concept.lower()
+        visual_match = 0.5
+        practical_match = 0.5
+        global_match = 0.5
+        if any(k in concept_lower for k in ["gate", "circuit", "graphics", "rendering", "animation", "visual"]):
+            visual_match = 0.8
+        if any(k in concept_lower for k in ["process", "memory", "file", "scheduling", "analysis", "refactoring", "testing", "implementation"]):
+            practical_match = 0.8
+        if any(k in concept_lower for k in ["theory", "algorithm", "logic", "design", "architecture", "model"]):
+            global_match = 0.8
+        match_score = (
+            visual_match * profile["visual"] +
+            practical_match * profile["sensing"] +
+            global_match * profile["global"] +
+            0.5 * profile["active"]
+        ) / 4.0
+        edge_prob = min(0.95, max(0.05, match_score))
+        cg.E.append({"from": best_course, "to": concept, "relation": "teaches_concept", "prob": edge_prob,
+                     "is_recommended_path": True, "visual_match": visual_match,
+                     "practical_match": practical_match, "global_match": global_match})
+        cg.a[concept] = edge_prob * 0.5
+    cg.add_reasoning_step(f"  Expanded to {len(concepts)} concepts: {', '.join(concepts)}")
+
+    cg.add_reasoning_step("Attention Update: Focusing on the recommended path")
+    cg.a[student_name] = 0.08
+    for ctx in context_nodes:
+        cg.a[ctx] = 0.04
     for pole in poles:
-        personalization[pole] = max(0.05, _safe_float(profile.get(pole.lower(), 0.5)))
-    attention = add_attention_scores(graph, iterations=max(GRAPH_ATTENTION_STEPS, n_steps * 3),
-                                     personalization=personalization)
-    cg.a = attention
-    retrieved_graph, retrieved_ranking = retrieve_contextual_subgraph(
-        graph, [student_name, best_course], max_hops=3, top_k=15)
-    cg.add_reasoning_step(
-        f"GraphRAG-style contextual retrieval: selected {retrieved_graph.number_of_nodes()} nodes "
-        f"and {retrieved_graph.number_of_edges()} relationships across up to 3 hops.")
-    if retrieved_ranking:
-        cg.add_reasoning_step("Retrieved contextual evidence: " + ", ".join(
-            f"{node} (score={score:.4f})" for node, score in retrieved_ranking[:8]))
-    for edge in cg.E:
-        if graph.has_edge(edge["from"], edge["to"]):
-            edge["attention"] = _safe_float(graph[edge["from"]][edge["to"]].get("attention", 0.0))
-    cg.add_reasoning_step(f"System 2: Propagated attention over {graph.number_of_nodes()} nodes and {graph.number_of_edges()} directed relationships.")
-    cg.add_reasoning_step("Probability semantics: match probabilities are relative compatibility estimates; extraction confidence is model-reported and evidence-filtered, not statistically calibrated.")
-    for course, result in comparison_results.items():
-        cg.add_reasoning_step(f"Causal analysis preserved — {course}: ITE={_safe_float(result.get('ite', 0.0)):+.5f}; predicted grade={_safe_float(result.get('predicted_grade', 0.0)):.4f}.")
-    cg.add_reasoning_step("Top attention nodes: " + ", ".join(
-        f"{node} ({score:.3f})" for node, score in sorted(cg.a.items(), key=lambda x: x[1], reverse=True)[:10]))
+        cg.a[pole] = pole_scores[pole] * 0.04
+    cg.a[best_course] = 0.35
+    for concept in concepts:
+        for e in cg.E:
+            if e["to"] == concept:
+                cg.a[concept] = e["prob"] * 0.25
+                break
+    for course in courses:
+        if course != best_course:
+            cg.a[course] = 0.015
+    total = sum(cg.a.values())
+    if total > 0:
+        for node in cg.V:
+            cg.a[node] = cg.a.get(node, 0) / total
+
+    top_nodes = sorted(cg.a.items(), key=lambda x: x[1], reverse=True)[:8]
+    cg.add_reasoning_step(f"  Highest attention: " +
+                         ", ".join([f'{n} ({v:.3f})' for n, v in top_nodes if v > 0.01]))
+    cg.add_reasoning_step(f"Prediction: '{best_course}' recommended")
+    cg.add_reasoning_step(f"   ITE = {comparison_results[best_course]['ite']:.3f}, Grade = {comparison_results[best_course]['predicted_grade']:.3f}")
+    cg.add_reasoning_step(f"   Credit Hours: {comparison_results[best_course].get('credit_hours', 'Unknown')}")
+
+    E_tuples = [(e["from"], e["to"], e["prob"]) for e in cg.E]
+    V_list = cg.V
+    X_dict = cg.X
+    a_dict = cg.a
+
+    course_names = list(course_features.keys())
+    initial_a = a_dict.copy()
+
+    for step in range(1, n_steps + 1):
+        V_list, E_tuples, X_dict, a_dict, trace = iterative_reasoning_step(
+            V_list, E_tuples, X_dict, a_dict, profile, course_features, concepts, best_course, step,
+            initial_a=initial_a,
+            course_names=course_names
+        )
+        cg.add_reasoning_step(trace)
+
+    cg.V = V_list
+    cg.E = []
+    for u, v, p in E_tuples:
+        cg.E.append({"from": u, "to": v, "prob": p, "relation": "reasoned"})
+    cg.X = X_dict
+    cg.a = a_dict
+
+    total = sum(cg.a.values())
+    if total > 0:
+        for node in cg.V:
+            cg.a[node] = cg.a.get(node, 0) / total
+
+    final_top = sorted(cg.a.items(), key=lambda x: x[1], reverse=True)[:8]
+    cg.add_reasoning_step(f"Final attention after {n_steps} Reasoning iterations: " +
+                         ", ".join([f'{n} ({v:.3f})' for n, v in final_top if v > 0.01]))
+
     return cg
 
 
-# SECTION 9: COMPREHENSIVE GRAPH VISUALIZATION
+# SECTION 9: COMPREHENSIVE COGNITIVE GRAPH VISUALIZATION
 
 def visualize_comparative_cognitive_graph(cg, profile, comparison_results,
                                           title="Comprehensive Cognitive Graph",
                                           save_files=False, filename_base="cognitive_graph",
                                           pdf_mode=False):
-    G = cg.to_networkx()
-    if not G.nodes:
-        fig, ax = plt.subplots(figsize=(12, 8))
-        ax.text(0.5, 0.5, "No cognitive graph nodes are available.", ha="center", va="center")
-        ax.axis("off")
-        return fig
+    student_name = cg.student_name
+    G = nx.DiGraph()
+    for node in cg.V:
+        G.add_node(node, attention=cg.a.get(node, 0.0))
+    for e in cg.E:
+        G.add_edge(e["from"], e["to"], prob=e["prob"],
+                   is_recommended_path=e.get("is_recommended_path", False),
+                   ite=e.get("ite", 0),
+                   relation=e.get("relation", ""))
 
-    # Layered layout keeps the student and FSLSM core visually central, with RAG evidence on the right.
-    types = nx.get_node_attributes(G, "type")
-    groups = {
-        "student": [n for n, t in types.items() if t == "student"],
-        "context": [n for n, t in types.items() if t == "context"],
-        "fslsm": [n for n, t in types.items() if t == "fslsm_dimension"],
-        "course": [n for n, t in types.items() if t == "course"],
-        "document": [n for n, t in types.items() if t == "document"],
-        "chunk": [n for n, t in types.items() if t == "chunk"],
-        "entity": [n for n, t in types.items() if t == "entity"],
-        "concept": [n for n, t in types.items() if t == "concept"],
+    colors = {
+        "student": "#E8F5E9", "student_border": "#2E7D32",
+        "context": "#E3F2FD", "context_border": "#1565C0",
+        "pole": "#F3E5F5", "pole_border": "#7B1FA2",
+        "course": "#E3F2FD", "course_border": "#1565C0",
+        "best_course": "#FFF8E1", "best_course_border": "#E65100",
+        "concept": "#FFF3E0", "concept_border": "#E65100",
+        "recommended_edge": "#D32F2F", "other_edge": "#1565C0",
+        "edge_label_bg": "white",
     }
-    pos = {}
-    def place(items, x, y, spread=1.2):
-        if not items:
-            return
-        xs = np.linspace(-spread, spread, len(items)) if len(items) > 1 else [0.0]
-        for node, xx in zip(items, xs):
-            pos[node] = (x + float(xx), y)
-    place(groups["student"], 0, 3.6, 0)
-    place(groups["context"], -3.4, 2.6, 2.4)
-    place(groups["fslsm"], 0, 1.8, 3.0)
-    place(groups["course"], 0, 0.1, max(2.0, len(groups["course"]) * 0.85))
-    place(groups["document"], 4.0, -1.0, 2.0)
-    place(groups["chunk"], 6.8, -2.1, 2.2)
-    place(groups["entity"] + groups["concept"], 2.5, -3.3, max(2.8, (len(groups["entity"])+len(groups["concept"])) * 0.5))
-    # Ensure any nodes added by future extractors still receive positions.
-    unplaced = [n for n in G.nodes if n not in pos]
-    place(unplaced, -4.0, -2.8, max(1.5, len(unplaced) * 0.4))
 
-    palette = {"student": "#B8E0D2", "context": "#CFE3F4", "fslsm": "#E8DDF3",
-               "course": "#A9D6E5", "document": "#F3D6A4", "chunk": "#EFB4C8",
-               "entity": "#DCC9A8", "concept": "#C7DDBA"}
-    border = {"student": "#287653", "context": "#3976A8", "fslsm": "#79549A",
-              "course": "#286B85", "document": "#A77A32", "chunk": "#B34E76",
-              "entity": "#92733D", "concept": "#5F874C"}
-    fig, ax = plt.subplots(figsize=(22 if not pdf_mode else 18, 14), facecolor="white")
-    ax.set_facecolor("white")
-    for u, v, data in G.edges(data=True):
-        prob = _safe_float(data.get("probability", 0.5))
-        width = 0.7 + 2.6 * prob
-        is_recommended = data.get("is_recommended_path", False)
-        nx.draw_networkx_edges(G, pos, edgelist=[(u, v)], arrows=True, arrowsize=14,
-                               width=width, alpha=0.58,
-                               edge_color="#C14E58" if is_recommended else "#77818C",
-                               style="solid" if is_recommended else "dashed",
-                               connectionstyle="arc3,rad=0.04", ax=ax)
-    for node_type, nodes in groups.items():
-        if not nodes:
+    figsize = (20, 14) if pdf_mode else (20, 14)
+    fig, ax = plt.subplots(figsize=figsize, facecolor="white")
+    plt.sca(ax)
+
+    context_names = [cg.country, cg.degree, f"Year: {cg.semester}", cg.university]
+    context_names = [c for c in context_names if c]
+    poles = ["Visual", "Sensing", "Active", "Global"]
+
+    context_nodes = []
+    pole_nodes = []
+    courses_nodes = []
+    concepts_nodes = []
+    for node in cg.V:
+        if node == student_name:
             continue
-        sizes = [1500 + 9500 * _safe_float(G.nodes[n].get("attention", 0.0)) for n in nodes]
-        if node_type == "student":
-            sizes = [3900 for _ in nodes]
-        nx.draw_networkx_nodes(G, pos, nodelist=nodes, node_size=sizes,
-                               node_color=palette[node_type], edgecolors=border[node_type],
-                               linewidths=1.8, alpha=0.96, ax=ax)
-
-    labels = {}
-    for node in G.nodes:
-        t = types.get(node, "concept")
-        att = _safe_float(G.nodes[node].get("attention", 0.0))
-        if t == "student":
-            labels[node] = f"{node}\nStudent"
-        elif t == "fslsm_dimension":
-            labels[node] = f"{node}\nscore={G.nodes[node].get('score', 0):.2f}\na={att:.3f}"
-        elif t == "course":
-            iv = _safe_float(comparison_results.get(node, {}).get("ite", 0.0))
-            prefix = "★ " if node == cg.best_course else ""
-            labels[node] = f"{prefix}{node}\nITE={iv:+.4f}\na={att:.3f}"
-        elif t == "chunk":
-            labels[node] = f"{node.split('::')[-1]}\nChunk\na={att:.3f}"
-        elif t == "document":
-            labels[node] = f"{G.nodes[node].get('title', node)}\nDocument"
+        if node in context_names:
+            context_nodes.append(node)
+        elif node in poles:
+            pole_nodes.append(node)
+        elif any(e["to"] == node and e["from"] in poles for e in cg.E):
+            courses_nodes.append(node)
         else:
-            labels[node] = f"{G.nodes[node].get('name', node)}\n{t}\na={att:.3f}"
-    nx.draw_networkx_labels(G, pos, labels=labels, font_size=7 if pdf_mode else 8,
-                            font_weight="medium", ax=ax)
+            concepts_nodes.append(node)
 
-    # Avoid unreadable edge-label clutter: prioritize higher-probability and recommendation edges.
-    ranked_edges = sorted(G.edges(data=True),
-                          key=lambda x: (_safe_float(x[2].get("is_recommended_path", False)),
-                                         _safe_float(x[2].get("probability", 0))), reverse=True)
-    edge_labels = {}
-    for u, v, data in ranked_edges[:min(32, len(ranked_edges))]:
-        edge_labels[(u, v)] = (f"{data.get('relation', 'RELATED_TO')}\n"
-                               f"p={_safe_float(data.get('probability', 0)):.2f} | "
-                               f"a={_safe_float(data.get('attention', 0)):.3f}")
-    if edge_labels:
-        nx.draw_networkx_edge_labels(G, pos, edge_labels=edge_labels,
-                                     font_size=6 if pdf_mode else 7, label_pos=0.5,
-                                     rotate=False, bbox=dict(boxstyle="round,pad=0.15",
-                                     facecolor="white", alpha=0.75, edgecolor="none"), ax=ax)
-    legend = [Line2D([0], [0], marker="o", color="w", label=t.replace("_", " ").title(),
-                     markerfacecolor=palette[t], markeredgecolor=border[t], markersize=10)
-              for t in palette]
-    legend += [Line2D([0], [0], color="#C14E58", lw=2.5, label="Recommended path"),
-               Line2D([0], [0], color="#77818C", lw=1.5, linestyle="--", label="Other relation")]
-    ax.legend(handles=legend, loc="upper left", bbox_to_anchor=(1.005, 1.0), fontsize=8)
-    ax.set_title(f"{title}\nNode size = propagated attention | Edge p = relationship score | Edge a = attention flow",
-                 fontsize=13, pad=18)
+    spacing = 1.5 if pdf_mode else 1.3
+    pos = {}
+    pos[student_name] = (0, 2.8 if pdf_mode else 3.0)
+    num_ctx = len(context_nodes)
+    if num_ctx > 0:
+        for i, ctx in enumerate(context_nodes):
+            x = (i - (num_ctx - 1) / 2) * spacing
+            pos[ctx] = (x, 1.8 if pdf_mode else 2.0)
+    num_poles = len(pole_nodes)
+    if num_poles > 0:
+        for i, pole in enumerate(pole_nodes):
+            x = (i - (num_poles - 1) / 2) * 0.9
+            pos[pole] = (x, 0.9 if pdf_mode else 1.0)
+    num_courses = len(courses_nodes)
+    if num_courses > 0:
+        for i, course in enumerate(courses_nodes):
+            x = (i - (num_courses - 1) / 2) * 1.4
+            pos[course] = (x, -0.2 if pdf_mode else 0.0)
+    best_course = cg.best_course
+    if best_course and concepts_nodes:
+        best_x = pos.get(best_course, (0, 0))[0]
+        num_concepts = len(concepts_nodes)
+        if num_concepts > 1:
+            for i, concept in enumerate(concepts_nodes):
+                x = best_x + (i - (num_concepts - 1) / 2) * 0.8
+                pos[concept] = (x, -0.9 if pdf_mode else -1.0)
+        else:
+            pos[concepts_nodes[0]] = (best_x, -0.9 if pdf_mode else -1.0)
+
+    # Get dominant pole labels
+    dominant = get_dominant_poles(profile)
+    pole_display = {
+        "Visual": f"{dominant['Input'][0]} ({dominant['Input'][1]:.2f})",
+        "Sensing": f"{dominant['Perception'][0]} ({dominant['Perception'][1]:.2f})",
+        "Active": f"{dominant['Processing'][0]} ({dominant['Processing'][1]:.2f})",
+        "Global": f"{dominant['Understanding'][0]} ({dominant['Understanding'][1]:.2f})"
+    }
+
+    node_size_scale = 1.2 if pdf_mode else 1.0
+    nx.draw_networkx_nodes(G, pos, nodelist=[student_name],
+                          node_color=colors["student"], node_size=int(3500*node_size_scale),
+                          edgecolors=colors["student_border"], linewidths=2, ax=ax)
+    if context_nodes:
+        nx.draw_networkx_nodes(G, pos, nodelist=context_nodes,
+                              node_color=colors["context"], node_size=int(2800*node_size_scale),
+                              edgecolors=colors["context_border"], linewidths=2, ax=ax)
+    if pole_nodes:
+        nx.draw_networkx_nodes(G, pos, nodelist=pole_nodes,
+                              node_color=colors["pole"], node_size=int(2400*node_size_scale),
+                              edgecolors=colors["pole_border"], linewidths=2, ax=ax)
+    best_course_node = cg.best_course
+    best_nodes = [n for n in courses_nodes if n == best_course_node]
+    other_course_nodes = [n for n in courses_nodes if n != best_course_node]
+    if other_course_nodes:
+        nx.draw_networkx_nodes(G, pos, nodelist=other_course_nodes,
+                              node_color=colors["course"], node_size=int(2600*node_size_scale),
+                              edgecolors=colors["course_border"], linewidths=2, ax=ax)
+    if best_nodes:
+        nx.draw_networkx_nodes(G, pos, nodelist=best_nodes,
+                              node_color=colors["best_course"], node_size=int(3200*node_size_scale),
+                              edgecolors=colors["best_course_border"], linewidths=3, ax=ax)
+    if concepts_nodes:
+        concept_sizes = [max(1000, G.nodes[n].get("attention", 0.1) * 5000 + 500) for n in concepts_nodes]
+        concept_sizes = [int(s*node_size_scale) for s in concept_sizes]
+        nx.draw_networkx_nodes(G, pos, nodelist=concepts_nodes,
+                              node_color=colors["concept"], node_size=concept_sizes,
+                              edgecolors=colors["concept_border"], linewidths=2, ax=ax)
+
+    # Draw edges
+    edge_labels_dict = {}
+    for u, v, d in G.edges(data=True):
+        is_rec = d.get("is_recommended_path", False)
+        prob = d.get("prob", 0.1)
+        style = "solid" if is_rec else "dashed"
+        color = colors["recommended_edge"] if is_rec else colors["other_edge"]
+        width = 2.5 if is_rec else 1.5
+        nx.draw_networkx_edges(G, pos, edgelist=[(u, v)],
+                              width=width, alpha=0.8,
+                              edge_color=color, style=style,
+                              arrows=True, arrowsize=18, arrowstyle='->', ax=ax)
+        label = None
+        relation = d.get("relation", "")
+        if v in courses_nodes and "ite" in d and d["ite"] != 0 and u == cg.university:
+            label = f"ITE: {d['ite']:.3f}"
+        elif prob > 0.05:
+            label = f"p={prob:.2f}"
+        if label:
+            edge_labels_dict[(u, v)] = label
+
+    if edge_labels_dict:
+        fontsize_edge = 10 if pdf_mode else 8
+        nx.draw_networkx_edge_labels(G, pos, edge_labels_dict,
+                                     font_size=fontsize_edge, label_pos=0.5,
+                                     bbox=dict(boxstyle="round,pad=0.2",
+                                               facecolor=colors["edge_label_bg"], alpha=0.8),
+                                     ax=ax)
+
+    # Node labels
+    node_labels = {}
+    fontsize = 8 if pdf_mode else 9
+    for node in G.nodes:
+        attn = G.nodes[node].get("attention", 0)
+        if node == student_name:
+            node_labels[node] = f"{student_name}\n(V:{profile['visual']:.2f}\nS:{profile['sensing']:.2f}\nG:{profile['global']:.2f})"
+        elif node in context_nodes:
+            node_labels[node] = node
+        elif node in pole_nodes:
+            node_labels[node] = pole_display.get(node, node)
+        elif node in courses_nodes:
+            if node == best_course_node:
+                ite_val = comparison_results.get(node, {}).get("ite", 0)
+                cred = comparison_results.get(node, {}).get("credit_hours", "N/A")
+                node_labels[node] = f"* {node}\nITE: {ite_val:.3f}\nCredits: {cred}"
+            else:
+                ite_val = comparison_results.get(node, {}).get("ite", 0)
+                cred = comparison_results.get(node, {}).get("credit_hours", "N/A")
+                node_labels[node] = f"{node}\nITE: {ite_val:.3f}\nCredits: {cred}"
+        else:
+            node_labels[node] = f"{node}\na={attn:.2f}"
+    nx.draw_networkx_labels(G, pos, labels=node_labels, font_size=fontsize, font_weight="regular", ax=ax)
+
+    legend_fontsize = 9 if pdf_mode else 10
+    legend_elements = [
+        plt.Rectangle((0,0),1,1, facecolor=colors["student"], edgecolor=colors["student_border"], label="Student (Profile)"),
+        plt.Rectangle((0,0),1,1, facecolor=colors["context"], edgecolor=colors["context_border"], label="Context"),
+        plt.Rectangle((0,0),1,1, facecolor=colors["pole"], edgecolor=colors["pole_border"], label="FSLSM Pole (Dominant)"),
+        plt.Rectangle((0,0),1,1, facecolor=colors["course"], edgecolor=colors["course_border"], label="Course (Candidate)"),
+        plt.Rectangle((0,0),1,1, facecolor=colors["best_course"], edgecolor=colors["best_course_border"], label="Recommended Course"),
+        plt.Rectangle((0,0),1,1, facecolor=colors["concept"], edgecolor=colors["concept_border"], label="Concept"),
+        plt.Line2D([0], [0], color=colors["recommended_edge"], lw=2, linestyle='solid', label="Recommended Path"),
+        plt.Line2D([0], [0], color=colors["other_edge"], lw=2, linestyle='dashed', label="Other Paths")
+    ]
+    ax.legend(handles=legend_elements, loc='upper left', bbox_to_anchor=(1, 1), fontsize=legend_fontsize)
+
+    title_fontsize = 12 if pdf_mode else 14
+    ax.set_title(f"{title}\n(Solid = Recommended Path | Dashed = Other Paths | Node size = Attention)",
+                 fontsize=title_fontsize, pad=20)
     ax.axis("off")
     plt.tight_layout()
+
     if save_files:
-        plt.savefig(f"{filename_base}.png", dpi=300, bbox_inches="tight", facecolor="white")
+        png_filename = f"{filename_base}.png"
+        plt.savefig(png_filename, dpi=300, bbox_inches="tight", facecolor="white")
+        pdf_filename = f"{filename_base}.pdf"
+        try:
+            plt.savefig(pdf_filename, dpi=300, bbox_inches="tight", facecolor="white")
+        except Exception:
+            pass
     return fig
 
 
 # SECTION 10: CAUSAL ANALYSIS
-REQUIRED_NUMERIC_COLS = ['visual', 'sensing', 'active', 'global',
-                          'prior_gpa', 'C_vis', 'C_prac', 'C_struct', 'final_grade']
 
-
-def clean_dataset(df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict]:
-    original_len = len(df)
-    diag = {}
-    if 'Timestamp' in df.columns:
-        before = len(df)
-        df = df[df['Timestamp'].astype(str).str.strip() != 'Timestamp']
-        diag['header_rows_dropped'] = before - len(df)
-    if 'Student_ID' in df.columns:
-        before = len(df)
-        df = df[df['Student_ID'].astype(str).str.strip() != 'Student_ID']
-        diag['student_id_header_dropped'] = before - len(df)
-    before = len(df)
-    df = df.drop_duplicates()
-    diag['duplicates_dropped'] = before - len(df)
-    for col in REQUIRED_NUMERIC_COLS:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors='coerce')
-    before = len(df)
-    df = df.dropna(subset=[c for c in REQUIRED_NUMERIC_COLS if c in df.columns])
-    diag['nan_rows_dropped'] = before - len(df)
-    for col in ['visual', 'sensing', 'active', 'global',
-                'C_vis', 'C_prac', 'C_struct', 'final_grade']:
-        if col in df.columns:
-            df[col] = df[col].clip(0.0, 1.0)
-    if 'prior_gpa' in df.columns:
-        df['prior_gpa'] = df['prior_gpa'].clip(0.0, 4.0)
-    diag['original_len'] = original_len
-    diag['cleaned_len'] = len(df)
-    diag['total_dropped'] = original_len - len(df)
-    return df.reset_index(drop=True), diag
-
-
-def get_comparative_analysis(profile, course_features, llm, student_country="Pakistan",
-                              student_university=None):
+def get_comparative_analysis(profile, course_features, llm, student_country="Pakistan", student_university=None):
     dataset_path = os.path.join(BASE_DIR, "CogNet_Advisory_Data.csv")
     if not os.path.exists(dataset_path):
-        st.error(f"Dataset `CogNet_Advisory_Data.csv` not found at {dataset_path}.")
+        st.error(f"Original dataset `CogNet_Advisory_Data.csv` not found at {dataset_path}.")
+        st.markdown("Please ensure the file is in the same directory as the script.")
         st.stop()
-
+    
+    st.info("Using original dataset `CogNet_Advisory_Data.csv`.")
+    
     try:
-        df = pd.read_csv(dataset_path, on_bad_lines='skip', low_memory=False)
+        df = pd.read_csv(dataset_path)
+        st.success(f"Loaded {len(df)} records from: {dataset_path}")
+        
         df.rename(columns={
-            'Visual': 'visual', 'Sensing': 'sensing', 'Active': 'active',
-            'Global': 'global', 'GPA': 'prior_gpa',
-            'Course_Taken': 'course_taken', 'Final_Grade': 'final_grade'
+            'Visual': 'visual',
+            'Sensing': 'sensing',
+            'Active': 'active',
+            'Global': 'global',
+            'GPA': 'prior_gpa',
+            'Course_Taken': 'course_taken',
+            'Final_Grade': 'final_grade'
         }, inplace=True)
+        
+        required_cols = ['visual', 'sensing', 'active', 'global', 'prior_gpa', 
+                         'C_vis', 'C_prac', 'C_struct', 'final_grade']
+        for col in required_cols:
+            if col not in df.columns:
+                st.error(f"Column '{col}' not found in the dataset. Please check the CSV structure.")
+                st.stop()
+        df = df.dropna(subset=required_cols)
+        
     except Exception as e:
         st.error(f"Error reading the dataset: {e}")
         st.stop()
-    for col in REQUIRED_NUMERIC_COLS:
-        if col not in df.columns:
-            st.error(f"Column '{col}' not found in dataset.")
-            st.stop()
-    df, diag = clean_dataset(df)
-
-    with st.expander("🔍 Dataset Diagnostic Information", expanded=False):
-        st.write(f"**Rows**: {diag['original_len']} → **{diag['cleaned_len']}** "
-                 f"({diag['total_dropped']} dropped)")
-        for k, label in [('header_rows_dropped', 'Corrupt embedded header rows'),
-                         ('student_id_header_dropped', 'Corrupt Student_ID header rows'),
-                         ('duplicates_dropped', 'Duplicate rows'),
-                         ('nan_rows_dropped', 'Rows with NaN modeling values')]:
-            if diag.get(k):
-                st.write(f"- {label}: **{diag[k]}**")
-        st.write(f"- `C_vis` range: {df['C_vis'].min():.3f} – {df['C_vis'].max():.3f} "
-                 f"(std = {df['C_vis'].std():.4f})")
-        st.write(f"- `final_grade` range: {df['final_grade'].min():.3f} – "
-                 f"{df['final_grade'].max():.3f}")
-        if df['C_vis'].std() < 0.05:
-            st.warning("⚠ `C_vis` has very low variation. DML may produce attenuated estimates.")
-
+    
+    st.write("### Dataset Diagnostic Information")
+    st.write(f"`C_vis` range: {df['C_vis'].min():.3f} – {df['C_vis'].max():.3f}")
+    st.write(f"`C_vis` std deviation: {df['C_vis'].std():.3f}")
+    st.write(f"Unique values in `C_vis`: {df['C_vis'].nunique()}")
+    st.write(f"Any missing values? {df.isnull().any().any()}")
+    if df['C_vis'].std() < 0.01:
+        st.warning("`C_vis` has very low variation. Double ML may fail.")
+    
     avg_vis = df['C_vis'].mean()
     avg_prac = df['C_prac'].mean()
     avg_struct = df['C_struct'].mean()
-
+    
+    causal_graph = """
+    digraph {
+        prior_gpa -> C_vis;
+        prior_gpa -> C_prac;
+        prior_gpa -> C_struct;
+        prior_gpa -> final_grade;
+        visual -> final_grade;
+        sensing -> final_grade;
+        active -> final_grade;
+        global -> final_grade;
+        C_vis -> final_grade;
+        C_prac -> final_grade;
+        C_struct -> final_grade;
+    }
+    """
+    
+    model = CausalModel(
+        data=df,
+        treatment='C_vis',
+        outcome='final_grade',
+        graph=causal_graph,
+        common_causes=['visual', 'sensing', 'active', 'global', 'prior_gpa']
+    )
+    
+    identified_estimand = model.identify_effect(proceed_when_unidentifiable=True)
+    
     X = df[['visual', 'sensing', 'active', 'global']].values
     T = df['C_vis'].values
     Y = df['final_grade'].values
     W = df[['prior_gpa']].values
-
-    dml = None
-    dml_model_name = "None"
-    rscore_val = None
-    try:
-        dml = CausalForestDML(
-            model_y=RandomForestRegressor(n_estimators=100, min_samples_leaf=10,
-                                          max_depth=5, random_state=42, n_jobs=-1),
-            model_t=RandomForestRegressor(n_estimators=100, min_samples_leaf=10,
-                                          max_depth=5, random_state=42, n_jobs=-1),
-            discrete_treatment=False, cv=3, n_estimators=300,
-            min_samples_leaf=20, max_depth=5, random_state=42, inference=True)
-        dml.fit(Y, T, X=X, W=W)
-        dml_model_name = "CausalForestDML"
-    except Exception as e:
-        st.warning(f"CausalForestDML failed ({e}). Trying LinearDML.")
-        try:
-            dml = LinearDML(
-                model_y=GradientBoostingRegressor(),
-                model_t=GradientBoostingRegressor(),
-                discrete_treatment=False, cv=5)
-            dml.fit(Y, T, X=X, W=W)
-            dml_model_name = "LinearDML"
-        except Exception as e2:
-            st.error(f"Both DML models failed. ({e2})")
-            dml = None
-            dml_model_name = "Legacy"
-
-    if dml is not None:
-        try:
-            scorer = RScorer(
-                model_y=RandomForestRegressor(n_estimators=50, max_depth=5,
-                                              min_samples_leaf=10, random_state=42, n_jobs=-1),
-                model_t=RandomForestRegressor(n_estimators=50, max_depth=5,
-                                              min_samples_leaf=10, random_state=42, n_jobs=-1),
-                discrete_treatment=False, cv=3)
-            scorer.fit(Y, T, X=X, W=W)
-            rscore_val = scorer.score(dml)
-        except Exception:
-            rscore_val = None
-
-    student_X = np.array([[profile['visual'], profile['sensing'],
-                           profile['active'], profile['global']]])
-    if dml is not None:
-        cate = float(dml.effect(student_X)[0])
-        try:
-            lo, hi = dml.effect_interval(student_X, alpha=0.05)
-            cate_lo, cate_hi = float(lo[0]), float(hi[0])
-        except Exception:
-            cate_lo, cate_hi = cate, cate
-    else:
-        cate, cate_lo, cate_hi = 0.0, 0.0, 0.0
-
-    if rscore_val is not None:
-        if rscore_val < 0:
-            st.warning(f"⚠ **R-Score = {rscore_val:.4f}** (negative). "
-                       f"CATE model may be overfitting; treat estimates as directional.")
-        else:
-            st.info(f"✓ R-Score = {rscore_val:.4f}.")
-    st.caption(f"CATE model: **{dml_model_name}** | CATE = {cate:+.4f} "
-               f"(95% CI: [{cate_lo:+.4f}, {cate_hi:+.4f}])")
-
+    
+    dml = LinearDML(
+        model_y=GradientBoostingRegressor(),
+        model_t=GradientBoostingRegressor(),
+        discrete_treatment=False,
+        cv=3
+    )
+    dml.fit(Y, T, X=X, W=W)
+    
     results = {}
-    best_course, best_ite = None, -np.inf
-    for cname, feats in course_features.items():
-        # Base Grade Calculation
-        legacy_y = (0.5 + 0.3 * profile['visual'] * feats.get('C_vis', 0.5)
-                    + 0.2 * profile['sensing'] * feats.get('C_prac', 0.5)
-                    + 0.1 * profile['global'] * feats.get('C_struct', 0.5))
-        
-        legacy_baseline = (0.5 + 0.3 * profile['visual'] * avg_vis
-                           + 0.2 * profile['sensing'] * avg_prac
-                           + 0.1 * profile['global'] * avg_struct)
+    best_course = None
+    best_ite = -np.inf
+    
+    student_X = np.array([[profile['visual'], profile['sensing'], profile['active'], profile['global']]])
+    cate = dml.effect(student_X)[0]
+    
+    st.write("### Debug: ITE Calculation")
+    st.write(f"CATE value: {cate:.6f}")
+    st.write(f"Average C_vis: {avg_vis:.3f}")
+    
+    for course_name, features in course_features.items():
+        legacy_y = 0.5 + 0.3 * profile['visual'] * features.get('C_vis', 0.5) + \
+                        0.2 * profile['sensing'] * features.get('C_prac', 0.5) + \
+                        0.1 * profile['global'] * features.get('C_struct', 0.5)
+        legacy_baseline = 0.5 + 0.3 * profile['visual'] * avg_vis + \
+                                0.2 * profile['sensing'] * avg_prac + \
+                                0.1 * profile['global'] * avg_struct
         legacy_ite = legacy_y - legacy_baseline
         
-        # ITE (Impact) Calculation
-        delta_vis = feats.get('C_vis', 0.5) - avg_vis
+        delta_vis = features.get('C_vis', 0.5) - avg_vis
         causal_ite = cate * delta_vis
-        if abs(causal_ite) < 1e-6:
+        
+        if abs(causal_ite) < 0.0005:
             causal_ite = 0.0
         
-        # Final Grade
-        predicted_grade = max(0, min(1, legacy_y + causal_ite))
+        predicted_grade = legacy_y + causal_ite
+        predicted_grade = max(0, min(1, predicted_grade))
         
-        src_url = feats.get('source_url', 'Unknown')
-        src_type, src_label = detect_course_source(src_url, student_country, student_university)
+        source_url = features.get('source_url', 'Unknown')
+        source_type, source_label = detect_course_source(source_url, student_country, student_university)
         
-        matches = calculate_course_matches(profile, feats)
-        results[cname] = {
-            'ite': causal_ite, 'cate': cate, 'cate_ci': (cate_lo, cate_hi),
-            'legacy_ite': legacy_ite, 'predicted_grade': predicted_grade,
-            'base_grade': legacy_y, 'C_vis': feats.get('C_vis', 0.5),
-            'C_prac': feats.get('C_prac', 0.5), 'C_struct': feats.get('C_struct', 0.5),
-            'matches': matches,
-            'credit_hours': feats.get('credit_hours', 'Unknown'),
-            'source_type': src_type, 'source_label': src_label,
-            'source_url': src_url, 'rscore': rscore_val,
+        results[course_name] = {
+            'ite': causal_ite,
+            'legacy_ite': legacy_ite,
+            'predicted_grade': predicted_grade,
+            'credit_hours': features.get('credit_hours', 'Unknown'),
+            'cate': cate,
+            'source_type': source_type,
+            'source_label': source_label,
+            'source_url': source_url
         }
+        
+        st.write(f"{course_name}: C_vis={features.get('C_vis', 0.5):.3f}, delta_vis={delta_vis:.3f}, ITE={causal_ite:.6f}")
+        
         if causal_ite > best_ite:
-            best_ite, best_course = causal_ite, cname
-
-    # Relative course probabilities per FSLSM pole (softmax-normalized across the current shortlist).
-    for pole in ["Visual", "Sensing", "Active", "Global"]:
-        course_names = list(results.keys())
-        raw_scores = [results[c]["matches"][pole] for c in course_names]
-        rel_probs = softmax(raw_scores, temperature=0.20)
-        for cname, probability in zip(course_names, rel_probs):
-            results[cname].setdefault("match_probabilities", {})[pole] = float(probability)
-
-    ite_vals = [d['ite'] for d in results.values()]
-    all_eq = all(abs(i - ite_vals[0]) < 0.0005 for i in ite_vals)
-    all_near_zero = all(abs(i) < 0.005 for i in ite_vals)
-
-    def describe_course(f):
-        v, p, s = f.get('C_vis', 0.5), f.get('C_prac', 0.5), f.get('C_struct', 0.5)
-        cr = f.get('credit_hours', 'Unknown')
-        if p > 0.7:
-            nat = "practical-heavy (hands-on, lab-based)"
-        elif v > 0.7:
-            nat = "visual-heavy (theory with diagrams, visual aids)"
-        elif s > 0.7:
-            nat = "structured (well-organised, step-by-step)"
-        else:
-            nat = "balanced in content delivery"
-        lab = "with a lab component" if str(cr).endswith("+1") else "without a lab component"
-        return nat, lab, cr
-
-    best_nat, best_lab, best_cred = describe_course(course_features[best_course])
-    profile_text = (f"Visual: {profile['visual']:.2f}, Sensing (Practical): {profile['sensing']:.2f}, "
-                    f"Active: {profile['active']:.2f}, Global: {profile['global']:.2f}")
-    best_src_label = results[best_course].get('source_label', '')
-    best_src_type = results[best_course].get('source_type', 'semantic')
-    best_feats = course_features[best_course]
-    comp = get_course_content_comparison(best_course, best_src_type, best_feats)
-    resources = get_learning_resources(best_course)
-    res_text = "\n".join(f"- {p}: {', '.join(c)}" for p, c in resources.items())
-
-    # Calculate percentages and explicitly build the logic string
-    best_ite_pct = best_ite * 100
-    min_ite_pct = min(ite_vals) * 100
-    max_ite_pct = max(ite_vals) * 100
-    cate_lo_pct = cate_lo * 100
-    cate_hi_pct = cate_hi * 100
+            best_ite = causal_ite
+            best_course = course_name
     
-    base_grade_val = results[best_course]['base_grade']
-    pred_grade_val = results[best_course]['predicted_grade']
+    ite_values = [data['ite'] for data in results.values()]
+    all_equal = all(abs(ite - ite_values[0]) < 0.0001 for ite in ite_values)
+    
+    def describe_course(features):
+        vis = features.get('C_vis', 0.5)
+        prac = features.get('C_prac', 0.5)
+        struct = features.get('C_struct', 0.5)
+        credit = features.get('credit_hours', 'Unknown')
+        if prac > 0.7:
+            nature = "practical-heavy (hands-on, lab-based)"
+        elif vis > 0.7:
+            nature = "visual-heavy (theory with diagrams, visual aids)"
+        elif struct > 0.7:
+            nature = "structured (well-organised, step-by-step)"
+        else:
+            nature = "balanced in content delivery"
+        lab = "with a lab component" if str(credit).endswith("+1") else "without a lab component"
+        return nature, lab, credit
 
-    logical_breakdown = (
-        f"1. Base Grade = 0.5 + (0.3 * Your Visual ({profile['visual']:.2f}) * Course Visual ({best_feats.get('C_vis', 0.5):.2f})) "
-        f"+ (0.2 * Your Sensing ({profile['sensing']:.2f}) * Course Practical ({best_feats.get('C_prac', 0.5):.2f})) "
-        f"+ (0.1 * Your Global ({profile['global']:.2f}) * Course Structured ({best_feats.get('C_struct', 0.5):.2f})) = {base_grade_val:.3f}.\n"
-        f"2. Predicted Impact (ITE) = CATE ({cate:+.4f}) * (Course Visual ({best_feats.get('C_vis', 0.5):.2f}) - Dataset Avg Visual ({avg_vis:.2f})) = {best_ite:+.4f} ({best_ite_pct:+.2f}%).\n"
-        f"3. Final Predicted Grade = Base Grade ({base_grade_val:.3f}) + Impact ({best_ite:+.4f}) = {pred_grade_val:.3f}."
+    best_nature, best_lab, best_credit = describe_course(course_features[best_course])
+    profile_text = (
+        f"Visual: {profile['visual']:.2f}, Sensing (Practical): {profile['sensing']:.2f}, "
+        f"Active: {profile['active']:.2f}, Global: {profile['global']:.2f}"
     )
+    
+    best_source_label = results[best_course].get('source_label', '')
+    best_source_type = results[best_course].get('source_type', 'semantic')
+    best_features = course_features[best_course]
+    content_comp = get_course_content_comparison(best_course, best_source_type, best_features)
+    
+    learning_resources = get_learning_resources(best_course)
+    resources_text = "\n".join([f"- {platform}: {', '.join(courses)}" for platform, courses in learning_resources.items()])
 
-    note = ""
-    if all_near_zero:
-        note = (f"All predicted grade impacts are very close to zero (range "
-                f"[{min_ite_pct:+.2f}%, {max_ite_pct:+.2f}%], 95% CI for CATE = "
-                f"[{cate_lo_pct:+.2f}%, {cate_hi_pct:+.2f}%]). After controlling for prior GPA and "
-                f"FSLSM dimensions, visual content of the available courses has minimal "
-                f"impact on final grades. The recommendation is therefore driven primarily "
-                f"by alignment between your FSLSM profile and each course's pedagogical features.")
-    elif all_eq:
-        note = (f"All courses have very similar predicted grade impacts (≈ {ite_vals[0]:+.4f} or {ite_vals[0]*100:+.2f}%). "
-                f"Causal benefit is comparable; recommendation is based on best learning-style "
-                f"match and content alignment.")
-    elif best_ite < 0:
-        note = (f"The predicted grade impact is slightly negative ({best_ite:+.4f}, translating to "
-                f"{best_ite_pct:+.2f}%). This means the predicted grade impact is a minor "
-                f"decrease, primarily because the course's visual content is below the dataset average, "
-                f"even though the underlying trend (CATE) is positive ({cate:+.4f}). The 95% CI "
-                f"[{cate_lo_pct:+.2f}%, {cate_hi_pct:+.2f}%] includes zero, meaning the effect is "
-                f"statistically indistinguishable from no effect. This course is still the least "
-                f"negative option and aligns best with your learning style.")
-    elif abs(best_ite) < 0.005:
-        note = (f"Predicted grade impact is approximately zero ({best_ite:+.4f} or {best_ite_pct:+.2f}%), "
-                f"indicating neutral expected impact. Recommendation is driven by optimal "
-                f"learning-style alignment.")
-    else:
-        note = (f"Predicted grade impact is positive ({best_ite:+.4f} or {best_ite_pct:+.2f}%), "
-                f"suggesting a modest expected grade improvement.")
-
+    # --- UPDATED: Improved explanation logic for equal/negative ITE ---
+    equal_ite_note = ""
+    if all_equal:
+        equal_ite_note = (
+            f"All courses have very similar Causal ITE values (approximately {ite_values[0]:.3f}). "
+            f"This indicates that the causal benefit is comparable across courses. "
+            f"The recommendation is therefore based on the best learning style match and course content alignment."
+        )
+    # If best_ite is negative, add a note to explain the meaning
+    negative_ite_note = ""
+    if best_ite < 0:
+        negative_ite_note = (
+            f"The Causal ITE is negative ({best_ite:.3f}), which suggests a predicted decrease in grade for this student. "
+            f"However, among the available options, this course has the **least negative** impact and aligns best with your learning style. "
+            f"The recommendation prioritizes the most suitable match for your profile."
+        )
+    # If best_ite is zero, mention neutrality
+    zero_ite_note = ""
+    if abs(best_ite) < 0.0005:
+        zero_ite_note = (
+            f"The Causal ITE is approximately zero ({best_ite:.3f}), indicating a neutral expected impact on your grade. "
+            f"The recommendation is driven by the optimal alignment with your learning style and content preferences."
+        )
+    
+    # Combine notes - only one of them will be non-empty, but we can combine if needed
+    explanation_note = equal_ite_note or negative_ite_note or zero_ite_note
+    
     try:
-        cp = ChatPromptTemplate.from_messages([
+        comparison_prompt = ChatPromptTemplate.from_messages([
             SystemMessage(content=(
-                f"You are a learning analytics advisor. Causal analysis ({dml_model_name}, "
-                f"adjusting for prior GPA) determined best course '{best_course}' "
-                f"with Causal ITE = {best_ite:+.4f} (which is {best_ite_pct:+.2f}% in final grade).\n\n"
-                f"Model diagnostics: R-Score = "
-                f"{f'{rscore_val:.4f}' if rscore_val is not None else 'N/A'}, "
-                f"CATE = {cate:+.4f} (95% CI: [{cate_lo:+.4f}, {cate_hi:+.4f}]).\n\n"
-                f"Student Profile: {profile_text}\n"
-                f"Best course: Credits = {best_cred}, {best_nat}, {best_lab}. "
-                f"Source: {best_src_label}\n\n"
-                f"Content comparison: {json.dumps(comp)}\n"
-                f"Resources: {res_text}\n\n"
-                f"IMPORTANT NOTE:\n{note}\n\n"
-                f"LOGICAL BREAKDOWN:\n{logical_breakdown}\n\n"
-                f"Write a clear, layman-friendly explanation (5-7 sentences). Assume the student "
-                f"does not know statistical jargon. Instead of saying 'ITE' or 'CATE', use "
-                f"'predicted grade impact'. You MUST explicitly include the LOGICAL BREAKDOWN provided above "
-                f"in your response so the student sees exactly how their grade was calculated. "
-                f"Explain that a value like {best_ite_pct:+.2f}% means a very tiny (practically zero) "
-                f"change in their expected grade. Emphasize that the recommendation is based mainly on "
-                f"how well the course fits their learning style (Visual, Sensing, etc.), not just the grade impact. "
-                f"Be encouraging and transparent. Do not use formatting like asterisks or markdown."
+                f"You are a learning analytics advisor. The causal analysis (using Double ML, adjusting for prior GPA) has determined "
+                f"that the BEST course for this student is '{best_course}' with a Causal ITE of {best_ite:.3f}.\n\n"
+                f"Student Profile: {profile_text}\n\n"
+                f"Best course details: Credit Hours = {best_credit}, {best_nature}, {best_lab}.\n\n"
+                f"Course Source: This is a {best_source_label} course.\n\n"
+                f"Course Content Comparison:\n"
+                f"- Format: {content_comp['format']}\n"
+                f"- Structure: {content_comp['structure']}\n"
+                f"- Credit Hours: {content_comp['credit_hours']}\n"
+                f"- Lab Component: {content_comp['lab_component']}\n"
+                f"- Assessment: {content_comp['assessment']}\n"
+                f"- Textbook: {content_comp['textbook']}\n"
+                f"- Learning Style Fit: {content_comp['learning_style']}\n\n"
+                f"Suggested Learning Resources (Online Platforms):\n{resources_text}\n\n"
+                f"{explanation_note}\n\n"
+                f"Your task is to write a concise but comprehensive explanation (4-6 sentences) that:\n"
+                f"1. States why '{best_course}' is the optimal choice – interpret the Causal ITE appropriately (positive, negative, or neutral).\n"
+                f"2. Relates the course's pedagogical features (visual/practical/structured content, credit hours, lab component) to the student's specific learning profile.\n"
+                f"3. Mentions the course source type (regional vs. international) and provides a brief content comparison.\n"
+                f"4. Suggests online platforms where the student can find supplementary learning resources.\n"
+                f"5. Emphasises that the causal ITE accounts for confounders like prior GPA.\n"
+                f"6. If all ITE values are similar, explain that the choice is based on learning style match and content alignment.\n"
+                f"7. If the ITE is negative, explain that it's the least negative option and the best fit.\n"
+                f"8. If the ITE is zero, explain the neutral impact and focus on the learning style match.\n\n"
+                f"Be precise and avoid vague statements. Use numbers where appropriate."
             )),
-            HumanMessage(content=f"Student: {profile_text}\n"
-                                f"Results: {json.dumps({k: {kk: vv for kk, vv in v.items() if kk != 'cate_ci'} for k, v in results.items()}, indent=2)}\n"
-                                f"Best: {best_course} (ITE={best_ite:+.4f} or {best_ite_pct:+.2f}%, Grade={results[best_course]['predicted_grade']:.3f})\n"
-                                f"Note: {note}\nLogical Breakdown: {logical_breakdown}")
+            HumanMessage(content=(
+                f"Student Profile: Visual={profile['visual']:.2f}, Sensing={profile['sensing']:.2f}, "
+                f"Global={profile['global']:.2f}, Active={profile['active']:.2f}.\n\n"
+                f"All Course Results: {json.dumps(results, indent=2)}\n\n"
+                f"Best course: {best_course} (Causal ITE = {best_ite:.3f}, Legacy ITE = {results[best_course]['legacy_ite']:.3f}, "
+                f"Credits: {best_credit}, Nature: {best_nature}, Lab: {best_lab})\n\n"
+                f"Course Source: {best_source_label}\n"
+                f"Content Comparison: {json.dumps(content_comp)}\n"
+                f"Learning Resources: {resources_text}\n"
+                f"Explanation Note: {explanation_note}\n\n"
+                f"Generate a clear, insightful explanation for the student."
+            ))
         ])
-        final_exp = safe_llm_call(cp | llm | StrOutputParser(), {})
-    except Exception:
-        final_exp = (f"Based on causal analysis ({dml_model_name}), **{best_course}** is recommended "
-                     f"(Predicted Grade Impact = {best_ite:+.4f} or {best_ite_pct:+.2f}%). {note} Course is {best_nat} "
-                     f"and {best_lab}, fitting your profile ({profile_text}). {logical_breakdown} "
-                     f"Supplementary: {', '.join(resources.keys())}.")
-
-    return best_course, results, final_exp, df
+        chain = comparison_prompt | llm | StrOutputParser()
+        final_explanation = safe_llm_call(chain, {})
+    except Exception as e:
+        final_explanation = (
+            f"Based on causal analysis, '{best_course}' is recommended (Causal ITE = {best_ite:.3f}). "
+            f"This {best_source_label} course, with its {best_nature} and {best_lab}, fits your learning profile ({profile_text}). "
+            f"Content comparison: {content_comp['format']}, {content_comp['structure']}. "
+            f"For supplementary learning, consider platforms like {', '.join(learning_resources.keys())}. "
+            f"Compared to other courses, it provides the best expected causal benefit, adjusting for confounders like prior GPA."
+            f"{' ' + equal_ite_note if equal_ite_note else ''}"
+            f"{' ' + negative_ite_note if negative_ite_note else ''}"
+            f"{' ' + zero_ite_note if zero_ite_note else ''}"
+        )
+    
+    return best_course, results, final_explanation, df
 
 
 # SECTION 11: CROSS-VALIDATION
+
 def run_cross_validation_with_baselines(df, n_splits=5):
-    feature_cols = ['visual', 'sensing', 'active', 'global', 'prior_gpa',
+    feature_cols = ['visual', 'sensing', 'active', 'global', 'prior_gpa', 
                     'C_vis', 'C_prac', 'C_struct']
     X = df[feature_cols].values
     y = df['final_grade'].values
+    
     kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)
+    
     results = {
         'Linear Regression': {'rmse': [], 'mae': [], 'r2': []},
-        'Ridge Regression': {'rmse': [], 'mae': [], 'r2': []},
         'Random Forest': {'rmse': [], 'mae': [], 'r2': []},
-        'Double ML': {'rmse': [], 'mae': [], 'r2': []},
+        'Double ML': {'rmse': [], 'mae': [], 'r2': []}
     }
+    
     dml_errors = []
-    for fold, (tr, te) in enumerate(kf.split(X)):
-        Xtr, Xte = X[tr], X[te]
-        ytr, yte = y[tr], y[te]
-        for name, model in [('Linear Regression', LinearRegression()),
-                            ('Ridge Regression', Ridge(alpha=1.0, random_state=42))]:
-            model.fit(Xtr, ytr)
-            pred = model.predict(Xte)
-            results[name]['rmse'].append(np.sqrt(mean_squared_error(yte, pred)))
-            results[name]['mae'].append(mean_absolute_error(yte, pred))
-            results[name]['r2'].append(r2_score(yte, pred))
+    
+    for fold, (train_idx, test_idx) in enumerate(kf.split(X)):
+        X_train, X_test = X[train_idx], X[test_idx]
+        y_train, y_test = y[train_idx], y[test_idx]
+        
+        lr = LinearRegression()
+        lr.fit(X_train, y_train)
+        pred_lr = lr.predict(X_test)
+        results['Linear Regression']['rmse'].append(np.sqrt(mean_squared_error(y_test, pred_lr)))
+        results['Linear Regression']['mae'].append(mean_absolute_error(y_test, pred_lr))
+        results['Linear Regression']['r2'].append(r2_score(y_test, pred_lr))
+        
         rf = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
-        rf.fit(Xtr, ytr)
-        prf = rf.predict(Xte)
-        results['Random Forest']['rmse'].append(np.sqrt(mean_squared_error(yte, prf)))
-        results['Random Forest']['mae'].append(mean_absolute_error(yte, prf))
-        results['Random Forest']['r2'].append(r2_score(yte, prf))
+        rf.fit(X_train, y_train)
+        pred_rf = rf.predict(X_test)
+        results['Random Forest']['rmse'].append(np.sqrt(mean_squared_error(y_test, pred_rf)))
+        results['Random Forest']['mae'].append(mean_absolute_error(y_test, pred_rf))
+        results['Random Forest']['r2'].append(r2_score(y_test, pred_rf))
+        
         try:
-            Xdml_tr = df.iloc[tr][['visual', 'sensing', 'active', 'global']].values
-            Ttr = df.iloc[tr]['C_vis'].values
-            Ytr = df.iloc[tr]['final_grade'].values
-            Wtr = df.iloc[tr][['prior_gpa']].values
-            if np.std(Ttr) < 1e-6:
-                raise ValueError(f"Fold {fold}: C_vis constant")
+            X_train_dml = df.iloc[train_idx][['visual', 'sensing', 'active', 'global']].values
+            T_train = df.iloc[train_idx]['C_vis'].values
+            Y_train = df.iloc[train_idx]['final_grade'].values
+            W_train = df.iloc[train_idx][['prior_gpa']].values
+            
+            if np.std(T_train) < 1e-6:
+                raise ValueError(f"Fold {fold}: C_vis is constant (std={np.std(T_train):.2e})")
+            
             dml = LinearDML(
                 model_y=GradientBoostingRegressor(n_estimators=50, random_state=42),
                 model_t=GradientBoostingRegressor(n_estimators=50, random_state=42),
-                discrete_treatment=False, cv=2)
-            dml.fit(Ytr, Ttr, X=Xdml_tr, W=Wtr)
-            Xdml_te = df.iloc[te][['visual', 'sensing', 'active', 'global']].values
-            cate_te = dml.effect(Xdml_te)
+                discrete_treatment=False,
+                cv=2
+            )
+            dml.fit(Y_train, T_train, X=X_train_dml, W=W_train)
+            
+            X_test_dml = df.iloc[test_idx][['visual', 'sensing', 'active', 'global']].values
+            cate_test = dml.effect(X_test_dml)
+            
             avg_vis = df['C_vis'].mean()
-            base = Ridge(alpha=1.0, random_state=42).fit(Xtr, ytr)
-            pred_base = base.predict(Xte)
+            
+            base_predictor = Ridge(alpha=1.0, random_state=42)
+            base_predictor.fit(X_train, y_train)
+            pred_base = base_predictor.predict(X_test)
+            
             pred_dml = []
-            for pos, (_, row) in enumerate(df.iloc[te].iterrows()):
-                adj = cate_te[pos] * (row['C_vis'] - avg_vis)
-                pred_dml.append(np.clip(pred_base[pos] + adj, 0, 1))
+            for pos, (_, row) in enumerate(df.iloc[test_idx].iterrows()):
+                causal_adj = cate_test[pos] * (row['C_vis'] - avg_vis)
+                adjusted_pred = pred_base[pos] + causal_adj
+                pred_dml.append(np.clip(adjusted_pred, 0, 1))
+            
             pred_dml = np.array(pred_dml)
-            results['Double ML']['rmse'].append(np.sqrt(mean_squared_error(yte, pred_dml)))
-            results['Double ML']['mae'].append(mean_absolute_error(yte, pred_dml))
-            results['Double ML']['r2'].append(r2_score(yte, pred_dml))
+            results['Double ML']['rmse'].append(np.sqrt(mean_squared_error(y_test, pred_dml)))
+            results['Double ML']['mae'].append(mean_absolute_error(y_test, pred_dml))
+            results['Double ML']['r2'].append(r2_score(y_test, pred_dml))
+            
         except Exception as e:
-            dml_errors.append(f"Fold {fold}: {type(e).__name__} – {str(e)}")
+            error_msg = f"Fold {fold}: {type(e).__name__} – {str(e)}"
+            dml_errors.append(error_msg)
+            print(error_msg)
             continue
+    
     summary = {}
-    for m, met in results.items():
-        if met['rmse']:
-            summary[m] = {
-                'RMSE (↓)': f"{np.mean(met['rmse']):.4f} ± {np.std(met['rmse']):.4f}",
-                'MAE (↓)': f"{np.mean(met['mae']):.4f} ± {np.std(met['mae']):.4f}",
-                'R2 (↑)': f"{np.mean(met['r2']):.4f} ± {np.std(met['r2']):.4f}",
+    for method, metrics in results.items():
+        if metrics['rmse']:
+            summary[method] = {
+                'RMSE (↓)': f"{np.mean(metrics['rmse']):.4f} ± {np.std(metrics['rmse']):.4f}",
+                'MAE (↓)': f"{np.mean(metrics['mae']):.4f} ± {np.std(metrics['mae']):.4f}",
+                'R2 (↑)': f"{np.mean(metrics['r2']):.4f} ± {np.std(metrics['r2']):.4f}",
             }
         else:
-            summary[m] = {'RMSE (↓)': 'N/A', 'MAE (↓)': 'N/A', 'R2 (↑)': 'N/A'}
+            summary[method] = {'RMSE': 'N/A', 'MAE': 'N/A', 'R2': 'N/A'}
+    
     if dml_errors:
-        st.warning("Double ML failed on some folds:")
+        st.warning("Double ML failed on some folds. Errors:")
         for err in dml_errors:
             st.write(f"- {err}")
+    
     return pd.DataFrame(summary).T
 
 
-# SECTION 12: PDF REPORT
+# SECTION 12: PDF REPORT GENERATOR
+
+def clean_source_url(url: str) -> str:
+    """Remove common prefixes like 'Scraped from ' from the source URL."""
+    prefixes = ["Scraped from ", "Scraped from: ", "Scraped from - ", "Scraped from "]
+    for prefix in prefixes:
+        if url.startswith(prefix):
+            return url[len(prefix):]
+    return url
+
 def generate_pdf_report(profile, comparison_results, explanation, cg, simple_fig,
                         student_name, country, degree, semester, university,
                         courses, course_features, logo_path=None):
     buffer = BytesIO()
-    TOTAL_PAGES = 7
-
-    def new_page():
-        fig, ax = plt.subplots(figsize=(8.5, 11))
-        ax.axis("off")
-        return fig, ax
-
-    def footer(fig, n):
-        plt.figtext(0.5, 0.01, f"Page {n} of {TOTAL_PAGES}", ha='center', fontsize=9)
-
-    def draw_table(ax, y, title, headers, data, col_widths,
-                   title_fs=12, data_fs=8, bbox_w=0.9, row_h=0.038):
-        ax.text(0.5, y, title, fontsize=title_fs, fontweight='bold',
-                ha='center', va='top', transform=ax.transAxes)
-        ty = y - 0.04
-        
-        # FIX: Auto-wrap text to prevent overlapping
-        wrapped_data = []
-        max_lines = 1
-        for row in data:
-            wrapped_row = []
-            for i, cell in enumerate(row):
-                # Estimate character width based on column width
-                wrap_width = max(10, int(col_widths[i] * 60))
-                wc = textwrap.fill(str(cell), width=wrap_width, 
-                                   break_long_words=True, break_on_hyphens=True)
-                lines = wc.count('\n') + 1
-                if lines > max_lines:
-                    max_lines = lines
-                wrapped_row.append(wc)
-            wrapped_data.append(wrapped_row)
-            
-        n_rows = len(wrapped_data) + 1
-        # Dynamically adjust row height if multi-line
-        actual_row_h = max(0.03, row_h * (max_lines / 1.5)) 
-        table_h = max(0.10, actual_row_h * n_rows)
-        
-        colours = [['#d3d3d3'] * len(headers)] + \
-                  [['white'] * len(headers) for _ in range(len(wrapped_data))]
-        t = ax.table(cellText=[headers] + wrapped_data, loc='center',
-                     bbox=[0.5 - bbox_w/2, ty - table_h, bbox_w, table_h],
-                     cellColours=colours, colWidths=col_widths)
-        t.auto_set_font_size(False)
-        t.set_fontsize(data_fs)
-        t.scale(1, 1.2)
-        for c in range(len(headers)):
-            t[(0, c)].set_text_props(fontweight='bold', ha='center')
-        return ty - table_h - 0.05
-
-    def truncate_middle(s, length=40):
-        if len(s) <= length:
-            return s
-        return s[:length//2] + "..." + s[-length//2:]
-
-    def justify_text(text, width=85):
-        lines = textwrap.wrap(text, width=width)
-        justified_lines = []
-        for i, line in enumerate(lines):
-            if i == len(lines) - 1:
-                justified_lines.append(line)
-                continue
-            words = line.split()
-            if len(words) <= 1:
-                justified_lines.append(line)
-                continue
-            total_chars = sum(len(w) for w in words)
-            total_spaces_needed = width - total_chars
-            space_per_gap = total_spaces_needed // (len(words) - 1)
-            extra_spaces = total_spaces_needed % (len(words) - 1)
-            
-            justified = words[0]
-            for j in range(1, len(words)):
-                spaces = space_per_gap + (1 if j <= extra_spaces else 0)
-                justified += " " * spaces + words[j]
-            justified_lines.append(justified)
-        return "\n".join(justified_lines)
-
     with PdfPages(buffer) as pdf:
-        # ---------------- PAGE 1: Header + Profile + Recommendation + Logic ----------------
-        fig, ax = new_page()
-        lp = False
+        # Page 1: Summary tables (unchanged)
+        fig1, ax1 = plt.subplots(figsize=(8.5, 11))
+        ax1.axis('off')
+        
+        # Logo
+        logo_placed = False
         if logo_path and os.path.exists(logo_path):
             try:
-                img = Image.open(logo_path).convert('RGB')
+                img = Image.open(logo_path)
+                if img.mode != 'RGB':
+                    img = img.convert('RGB')
                 img.thumbnail((120, 120))
-                ax.imshow(img, extent=[0.05, 0.05 + 120/850, 0.92, 0.92 + 120/1100],
-                          aspect='auto', zorder=10, transform=ax.transAxes)
-                lp = True
+                ax1.imshow(img, extent=[0.05, 0.05 + 120/850, 0.92, 0.92 + 120/1100],
+                           aspect='auto', zorder=10, transform=ax1.transAxes)
+                logo_placed = True
             except Exception:
                 pass
-        ys = 0.88 if lp else 0.95
-        ax.text(0.05, ys, "CogNet Advisor Report", fontsize=18, fontweight='bold',
-                ha='left', va='top', transform=ax.transAxes)
-        ax.text(0.05, ys - 0.04,
-                "Cognitive Graph-Based Personalized Course Recommendation using FSLSM",
-                fontsize=11, ha='left', va='top', transform=ax.transAxes)
-        ax.text(0.05, ys - 0.08, "="*70, fontsize=10, ha='left', va='top',
-                transform=ax.transAxes)
-        iy = ys - 0.15
-        for i, line in enumerate([f"Student: {student_name}", f"Country: {country}",
-                                  f"Degree: {degree}", f"Year: {semester}",
-                                  f"University: {university if university else 'N/A'}"]):
-            ax.text(0.05, iy - i*0.04, line, fontsize=11, ha='left', va='top',
-                    transform=ax.transAxes)
-        yp = iy - 5*0.04 - 0.06
 
-        prof_data = [[k.title(), f"{profile[k]:.3f}"]
-                     for k in ['visual', 'verbal', 'sensing', 'intuitive',
-                               'active', 'reflective', 'global', 'sequential']]
-        yp = draw_table(ax, yp, "LEARNING STYLE PROFILE",
-                        ["Style", "Score"], prof_data, [0.5, 0.5])
+        y_start = 0.88 if logo_placed else 0.95
+        ax1.text(0.05, y_start, "CogNet Advisor Report", fontsize=18, fontweight='bold',
+                 ha='left', va='top', transform=ax1.transAxes)
+        ax1.text(0.05, y_start - 0.04, "Cognitive Graph-Based Personalized Course Recommendation System using FSLSM", 
+                 fontsize=12, ha='left', va='top', transform=ax1.transAxes)
+        ax1.text(0.05, y_start - 0.08, "="*70, fontsize=10, ha='left', va='top', transform=ax1.transAxes)
 
-        d = comparison_results[cg.best_course]
-        iv = d.get('ite', 0.0)
-        if abs(iv) < 1e-6: iv = 0.0
-        iv_pct = iv * 100
-        rec = [["Course", cg.best_course],
-               ["Predicted Grade Impact", f"{iv:+.4f} ({iv_pct:+.2f}%)"],
-               ["Final Predicted Grade", f"{d.get('predicted_grade', 0):.3f}"],
-               ["Credit Hours", d.get('credit_hours', 'Unknown')],
-               ["Source", d.get('source_label', '')]]
-        if d.get('rscore') is not None:
-            rec.append(["R-Score (CATE model)", f"{d['rscore']:+.4f}"])
-        yp = draw_table(ax, yp, "RECOMMENDED COURSE", ["Attribute", "Value"],
-                   rec, [0.5, 0.5])
-
-        logic_data = [
-            ["Base Grade (0.5 + profile*features)", f"{d.get('base_grade', 0.5):.3f}"],
-            ["Course Visual Score (C_vis)", f"{d.get('C_vis', 0.5):.2f}"],
-            ["Dataset Avg Visual Score", "0.50 (approx)"],
-            ["CATE (Avg effect)", f"{d.get('cate', 0):+.4f}"],
-            ["Predicted Grade Impact (ITE)", f"{iv:+.4f} ({iv_pct:+.2f}%)"],
-            ["Final Predicted Grade", f"{d.get('predicted_grade', 0):.3f}"]
+        # Student Info
+        info_y = y_start - 0.15
+        info_lines = [
+            f"Student: {student_name}",
+            f"Country: {country}",
+            f"Degree: {degree}",
+            f"Year: {semester}",
+            f"University: {university if university else 'N/A'}"
         ]
-        # Renamed to LOGICAL BREAKDOWN
-        draw_table(ax, yp, "LOGICAL BREAKDOWN", ["Variable", "Value"],
-                   logic_data, [0.6, 0.4], data_fs=8)
+        for i, line in enumerate(info_lines):
+            ax1.text(0.05, info_y - i*0.04, line, fontsize=11, ha='left', va='top',
+                     transform=ax1.transAxes)
 
-        footer(fig, 1)
-        pdf.savefig(fig, dpi=150, bbox_inches='tight')
-        plt.close(fig)
+        # Helper to draw a table with a title above (unchanged)
+        def draw_table(ax, y, title, headers, data, col_widths, 
+                       title_fontsize=12, header_fontsize=9, data_fontsize=9,
+                       bbox_width=0.9, title_colour='#d3d3d3', 
+                       header_colour='#d3d3d3', data_colour='white'):
+            ax.text(0.5, y, title, fontsize=title_fontsize, fontweight='bold',
+                    ha='center', va='top', transform=ax.transAxes)
+            table_y = y - 0.04
+            cell_text = [headers] + data
+            n_cols = len(headers)
+            header_colours = [header_colour] * n_cols
+            data_colours = [[data_colour] * n_cols for _ in range(len(data))]
+            all_colours = [header_colours] + data_colours
+            table = ax.table(cellText=cell_text,
+                             loc='center',
+                             bbox=[0.5 - bbox_width/2, table_y - 0.12, bbox_width, 0.14],
+                             cellColours=all_colours,
+                             colWidths=col_widths)
+            table.auto_set_font_size(False)
+            table.set_fontsize(data_fontsize)
+            table.scale(1, 1.5)
+            for col in range(n_cols):
+                table[(0, col)].set_text_props(fontweight='bold', ha='center')
+            for row in range(1, len(cell_text)):
+                for col in range(n_cols):
+                    table[(row, col)].set_text_props(ha='left')
+            return table_y - 0.16
 
-        # ---------------- PAGE 2: Match + ITE ----------------
-        fig, ax = new_page()
-        ax.text(0.05, 0.95, "LEARNING STYLE MATCH & ITE COMPARISON",
-                fontsize=14, fontweight='bold', ha='left', va='top', transform=ax.transAxes)
-        bf = course_features[cg.best_course]
-        match_data = [
-            ["Visual", f"{profile['visual']:.2f}",
-             f"{bf.get('C_vis', 0.5):.2f}",
-             f"{profile['visual']*bf.get('C_vis', 0.5):.2f}"],
-            ["Sensing (Practical)", f"{profile['sensing']:.2f}",
-             f"{bf.get('C_prac', 0.5):.2f}",
-             f"{profile['sensing']*bf.get('C_prac', 0.5):.2f}"],
-            ["Global (Structured)", f"{profile['global']:.2f}",
-             f"{bf.get('C_struct', 0.5):.2f}",
-             f"{profile['global']*bf.get('C_struct', 0.5):.2f}"],
-            ["Active (proxy)", f"{profile['active']:.2f}", "0.50",
-             f"{profile['active']*0.5:.2f}"],
+        # Learning Style Profile
+        y_pos = info_y - len(info_lines)*0.04 - 0.08
+        profile_headers = ["Learning Style", "Score"]
+        profile_data = [
+            ["Visual", f"{profile['visual']:.3f}"],
+            ["Verbal", f"{profile['verbal']:.3f}"],
+            ["Sensing", f"{profile['sensing']:.3f}"],
+            ["Intuitive", f"{profile['intuitive']:.3f}"],
+            ["Active", f"{profile['active']:.3f}"],
+            ["Reflective", f"{profile['reflective']:.3f}"],
+            ["Global", f"{profile['global']:.3f}"],
+            ["Sequential", f"{profile['sequential']:.3f}"]
         ]
-        yp = 0.88
-        yp = draw_table(ax, yp, "LEARNING STYLE MATCH (Primary Poles)",
-                        ["Pole", "Your Score", "Course Feature", "Match"],
-                        match_data, [0.28, 0.22, 0.25, 0.25])
+        ax1.text(0.5, y_pos, "LEARNING STYLE PROFILE", fontsize=12, fontweight='bold',
+                 ha='center', va='top', transform=ax1.transAxes)
+        table_y = y_pos - 0.04
+        n_cols = 2
+        cell_text = [profile_headers] + profile_data
+        all_colours = [['#d3d3d3'] * n_cols] + [['white'] * n_cols for _ in range(len(profile_data))]
+        table = ax1.table(cellText=cell_text,
+                          loc='center',
+                          bbox=[0.05, table_y - 0.28, 0.9, 0.30],
+                          cellColours=all_colours,
+                          colWidths=[0.5, 0.5])
+        table.auto_set_font_size(False)
+        table.set_fontsize(9)
+        table.scale(1, 1.5)
+        for col in range(n_cols):
+            table[(0, col)].set_text_props(fontweight='bold', ha='center')
+        for row in range(1, len(cell_text)):
+            for col in range(n_cols):
+                table[(row, col)].set_text_props(ha='left')
+        y_pos = table_y - 0.34
 
-        ite_data = []
-        for c, dd in comparison_results.items():
-            m = "*" if c == cg.best_course else " "
-            v = dd.get('ite', 0.0)
-            if abs(v) < 1e-6: v = 0.0
-            v_pct = v * 100
-            ite_data.append([f"{m} {c}", f"{dd.get('C_vis', 0.5):.2f}", 
-                             f"{dd.get('base_grade', 0.5):.3f}",
-                             f"{v:+.4f}", f"{v_pct:+.2f}%",
-                             f"{dd.get('predicted_grade', 0):.3f}"])
+        # Recommended Course
+        details = comparison_results[cg.best_course]
+        source_label = details.get('source_label', '')
+        ite_val = details.get('ite', 0.0)
+        if abs(ite_val) < 0.0005:
+            ite_val = 0.0
+        grade_val = details.get('predicted_grade', 0.0)
+        credit_val = details.get('credit_hours', 'Unknown')
         
-        draw_table(ax, yp, "COMPARATIVE ITE RESULTS",
-                   ["Course", "C_vis", "Base Grade", "Impact (ITE)", "Impact (%)", "Final Grade"],
-                   ite_data, [0.25, 0.15, 0.15, 0.15, 0.15, 0.15], data_fs=7)
-        footer(fig, 2)
-        pdf.savefig(fig, dpi=150, bbox_inches='tight')
-        plt.close(fig)
+        rec_headers = ["Attribute", "Value"]
+        rec_data = [
+            ["Course", cg.best_course],
+            ["Causal ITE", f"{ite_val:.3f}"],
+            ["Predicted Grade", f"{grade_val:.3f}"],
+            ["Credit Hours", credit_val],
+            ["Source", source_label]
+        ]
+        y_pos = draw_table(ax1, y_pos, "RECOMMENDED COURSE", rec_headers, rec_data,
+                           col_widths=[0.5, 0.5], bbox_width=0.9)
 
-        # ---------------- PAGE 3: Sources + Resources ----------------
-        fig, ax = new_page()
-        ax.text(0.05, 0.95, "SOURCE TRACEABILITY & LEARNING RESOURCES",
-                fontsize=14, fontweight='bold', ha='left', va='top', transform=ax.transAxes)
-        sd = []
-        for c, dd in comparison_results.items():
-            raw = dd.get('source_url', '')
-            url = clean_source_url(raw)
-            if url and url.lower().startswith('http'):
-                url_disp = truncate_middle(url, length=40)
+        # Learning Style Match
+        dominant = get_dominant_poles(profile)
+        match_headers = ["Learning Pole", "Your Score", "Course Feature", "Match Strength"]
+        match_data = []
+        for dim, (pole, score) in dominant.items():
+            if pole == "Visual":
+                course_feature = course_features[cg.best_course].get('C_vis', 0.5)
+            elif pole == "Sensing":
+                course_feature = course_features[cg.best_course].get('C_prac', 0.5)
+            elif pole == "Global":
+                course_feature = course_features[cg.best_course].get('C_struct', 0.5)
+            else:
+                course_feature = 0.5
+            match_score = score * course_feature
+            match_data.append([pole, f"{score:.2f}", f"{course_feature:.2f}", f"{match_score:.2f}"])
+        while len(match_data) < 4:
+            match_data.append(["N/A", "N/A", "N/A", "N/A"])
+        y_pos = draw_table(ax1, y_pos, "LEARNING STYLE MATCH", match_headers, match_data,
+                           col_widths=[0.25, 0.25, 0.25, 0.25], bbox_width=0.9, data_fontsize=8)
+
+        # Comparative ITE Results
+        ite_headers = ["Course", "Causal ITE", "Legacy ITE", "Grade"]
+        ite_data = []
+        for course, data in comparison_results.items():
+            marker = "*" if course == cg.best_course else " "
+            ite_val = data.get('ite', 0.0)
+            if abs(ite_val) < 0.0005:
+                ite_val = 0.0
+            legacy_val = data.get('legacy_ite', 0.0)
+            grade_val = data.get('predicted_grade', 0.0)
+            ite_data.append([f"{marker} {course}", f"{ite_val:+.3f}", f"{legacy_val:+.3f}", f"{grade_val:.3f}"])
+        y_pos = draw_table(ax1, y_pos, "COMPARATIVE ITE RESULTS", ite_headers, ite_data,
+                           col_widths=[0.3, 0.2, 0.25, 0.25], bbox_width=0.9, data_fontsize=8)
+
+        # Scraped Sources - FIXED: ensure correct data
+        src_headers = ["Course", "Source URL", "Source Type", "PDF Status"]
+        src_data = []
+        for course, data in comparison_results.items():
+            src_url = data.get('source_url', 'Unknown')
+            # Clean the source URL to remove "Scraped from " prefix
+            src_url_clean = clean_source_url(src_url)
+            src_type = data.get('source_label', 'Unknown')
+            # Determine PDF status based on source URL
+            if src_url and 'http' in src_url and 'Semantic' not in src_type:
                 pdf_status = "Cached PDF"
             else:
-                url_disp = "(semantic fallback — no URL)"
                 pdf_status = "Not available"
-            sd.append([c, url_disp, dd.get('source_label', ''), pdf_status])
-        yp = 0.88
-        yp = draw_table(ax, yp, "SCRAPED SOURCES",
-                        ["Course", "Source URL", "Source Type", "PDF Status"],
-                        sd, [0.22, 0.38, 0.22, 0.18])
-        
-        ax.text(0.5, yp, "SUGGESTED LEARNING RESOURCES",
-                fontsize=12, fontweight='bold', ha='center', va='top', transform=ax.transAxes)
-        yp -= 0.05
-        
-        resources_urls = get_learning_resources_with_urls(cg.best_course)
-        for plat, courses_list in resources_urls.items():
-            ax.text(0.06, yp, f"▸ {plat}", fontsize=9, fontweight='bold',
-                    ha='left', va='top', transform=ax.transAxes, color='#1565C0')
-            yp -= 0.025
-            for cn, _ in courses_list:
-                ax.text(0.10, yp, f"• {cn}", fontsize=8, ha='left', va='top',
-                        transform=ax.transAxes)
-                yp -= 0.022
-            yp -= 0.010
-        footer(fig, 3)
-        pdf.savefig(fig, dpi=150, bbox_inches='tight')
-        plt.close(fig)
+            display_url = src_url_clean if len(src_url_clean) < 60 else src_url_clean[:57] + "..."
+            src_data.append([course, display_url, src_type, pdf_status])
+        y_pos = draw_table(ax1, y_pos, "SCRAPED SOURCES", src_headers, src_data,
+                           col_widths=[0.2, 0.4, 0.2, 0.2], bbox_width=0.9, data_fontsize=7)
 
-        # ---------------- PAGE 4: Multi-Course Overlay ----------------
+        # Resource tables
+        resources_urls = get_learning_resources_with_urls(cg.best_course)
+        if resources_urls:
+            flat_resources = []
+            flat_urls = []
+            for platform, course_list in resources_urls.items():
+                for course_name, url in course_list:
+                    flat_resources.append(f"{platform}: {course_name}")
+                    flat_urls.append(url)
+            res_headers = ["Suggested Learning Resources"]
+            res_data = [[r] for r in flat_resources]
+            y_pos = draw_table(ax1, y_pos, "SUGGESTED LEARNING RESOURCES", res_headers, res_data,
+                               col_widths=[1.0], bbox_width=0.9, data_fontsize=7)
+            url_headers = ["Learning Resource URLs"]
+            url_data = [[u] for u in flat_urls]
+            y_pos = draw_table(ax1, y_pos, "LEARNING RESOURCE URLs", url_headers, url_data,
+                               col_widths=[1.0], bbox_width=0.9, data_fontsize=7)
+
+        plt.figtext(0.5, 0.01, "Page 1 of 5", ha='center', fontsize=9)
+        pdf.savefig(fig1, dpi=150, bbox_inches='tight')
+        plt.close(fig1)
+
+        # Page 2: Multi-course graph
         simple_fig.tight_layout()
-        plt.figtext(0.5, 0.01, f"Page 4 of {TOTAL_PAGES}", ha='center', fontsize=9)
+        plt.figtext(0.5, 0.01, "Page 2 of 5", ha='center', fontsize=9)
         pdf.savefig(simple_fig, dpi=150, bbox_inches='tight')
         plt.close(simple_fig)
 
-        # ---------------- PAGE 5: Comprehensive Graph ----------------
-        try:
-            cf = visualize_comparative_cognitive_graph(
-                cg, profile, comparison_results,
-                title=f"Comprehensive Cognitive Graph: {student_name}",
-                save_files=False, pdf_mode=True)
-            cf.tight_layout()
-            plt.figtext(0.5, 0.01, f"Page 5 of {TOTAL_PAGES}", ha='center', fontsize=9)
-            pdf.savefig(cf, dpi=150, bbox_inches='tight')
-            plt.close(cf)
-        except Exception as e:
-            fig, ax = new_page()
-            ax.text(0.5, 0.5, f"Graph rendering failed: {e}\n"
-                              f"See reasoning trace on Page 6.",
-                    ha='center', va='center', fontsize=11, transform=ax.transAxes)
-            footer(fig, 5)
-            pdf.savefig(fig, dpi=150, bbox_inches='tight')
-            plt.close(fig)
+        # Page 3: Comprehensive graph
+        comp_fig = visualize_comparative_cognitive_graph(
+            cg, profile, comparison_results,
+            title=f"Comprehensive Cognitive Graph: {student_name} -> Context -> Courses -> Concepts",
+            save_files=False,
+            pdf_mode=True
+        )
+        comp_fig.tight_layout()
+        plt.figtext(0.5, 0.01, "Page 3 of 5", ha='center', fontsize=9)
+        pdf.savefig(comp_fig, dpi=150, bbox_inches='tight')
+        plt.close(comp_fig)
 
-        # ---------------- PAGE 6: Reasoning Trace ----------------
-        fig, ax = new_page()
-        ax.text(0.05, 0.95, "REASONING TRACE",
-                fontsize=14, fontweight='bold', ha='left', va='top', transform=ax.transAxes)
-        trace_lines = []
-        for line in cg.reasoning_trace:
-            for wrapped in textwrap.wrap(line, width=105):
-                trace_lines.append(wrapped)
-        trace_text = "\n".join(trace_lines[:45])
-        ax.text(0.05, 0.90, trace_text, fontsize=7.5, ha='left', va='top',
-                transform=ax.transAxes, fontfamily='monospace')
-        footer(fig, 6)
-        pdf.savefig(fig, dpi=150, bbox_inches='tight')
-        plt.close(fig)
+        # Page 4: Reasoning Trace
+        fig4, ax4 = plt.subplots(figsize=(8.5, 11))
+        ax4.axis('off')
+        trace = "\n".join(cg.reasoning_trace)
+        ax4.text(0.05, 0.95, f"REASONING TRACE\n{'-'*40}\n{trace}",
+                 ha='left', va='top', fontsize=9, transform=ax4.transAxes, fontfamily='monospace')
+        plt.figtext(0.5, 0.01, "Page 4 of 5", ha='center', fontsize=9)
+        pdf.savefig(fig4, dpi=150, bbox_inches='tight')
+        plt.close(fig4)
 
-        # ---------------- PAGE 7: Master Explanation ----------------
-        fig, ax = new_page()
-        ax.text(0.05, 0.95, "MASTER CAUSAL EXPLANATION",
-                fontsize=14, fontweight='bold', ha='left', va='top', transform=ax.transAxes)
-        
-        justified_expl = justify_text(explanation, width=85)
-        
-        ax.text(0.05, 0.88, justified_expl, fontsize=10, ha='left', va='top',
-                multialignment='left', transform=ax.transAxes, linespacing=1.5,
-                fontfamily='sans-serif')
-                
-        footer(fig, 7)
-        pdf.savefig(fig, dpi=150, bbox_inches='tight')
-        plt.close(fig)
+        #Page 5: MASTER CAUSAL EXPLANATION & COMPARATIVE TABLE
+        fig5, ax5 = plt.subplots(figsize=(8.5, 11))
+        ax5.axis('off')
+
+        # Title
+        ax5.text(0.05, 0.95, "MASTER CAUSAL EXPLANATION & COMPARATIVE RESULTS", 
+                 fontsize=14, fontweight='bold', ha='left', va='top', transform=ax5.transAxes)
+
+        # Causal Explanation
+        ax5.text(0.05, 0.88, explanation, fontsize=10, ha='left', va='top', 
+                 transform=ax5.transAxes, wrap=True)
+
+        # Comparative Table (repeated)
+        y_table = 0.55
+        ax5.text(0.5, y_table, "COMPARATIVE ITE RESULTS", fontsize=12, fontweight='bold',
+                 ha='center', va='top', transform=ax5.transAxes)
+        table_y = y_table - 0.04
+        headers = ["Course", "Causal ITE", "Legacy ITE", "Grade"]
+        data = []
+        for course, data_dict in comparison_results.items():
+            marker = "*" if course == cg.best_course else " "
+            ite_val = data_dict.get('ite', 0.0)
+            if abs(ite_val) < 0.0005:
+                ite_val = 0.0
+            legacy_val = data_dict.get('legacy_ite', 0.0)
+            grade_val = data_dict.get('predicted_grade', 0.0)
+            data.append([f"{marker} {course}", f"{ite_val:+.3f}", f"{legacy_val:+.3f}", f"{grade_val:.3f}"])
+
+        cell_text = [headers] + data
+        table = ax5.table(cellText=cell_text,
+                          loc='center',
+                          bbox=[0.05, table_y - 0.28, 0.9, 0.30],
+                          cellColours=[['#d3d3d3']*4] + [['white']*4 for _ in range(len(data))],
+                          colWidths=[0.3, 0.2, 0.25, 0.25])
+        table.auto_set_font_size(False)
+        table.set_fontsize(9)
+        table.scale(1, 1.5)
+        for col in range(4):
+            table[(0, col)].set_text_props(fontweight='bold', ha='center')
+        for row in range(1, len(cell_text)):
+            for col in range(4):
+                table[(row, col)].set_text_props(ha='left')
+
+        # Note about best course
+        ax5.text(0.05, 0.12, f"* Recommended course: {cg.best_course} with Causal ITE = {comparison_results[cg.best_course]['ite']:.3f}",
+                 fontsize=10, ha='left', va='top', transform=ax5.transAxes)
+
+        plt.figtext(0.5, 0.01, "Page 5 of 5", ha='center', fontsize=9)
+        pdf.savefig(fig5, dpi=150, bbox_inches='tight')
+        plt.close(fig5)
 
     buffer.seek(0)
     return buffer
 
 
-# SECTION 13: MAIN APP
+# SECTION 13: STREAMLIT MAIN APPLICATION (MODIFIED QUESTION LAYOUT)
+
 def main():
     st.set_page_config(page_title="CogNet Advisor", layout="wide")
-
-    if not check_password():
-        st.stop()
-
+    
     logo_exists = LOGO_PATH and os.path.exists(LOGO_PATH)
-    c1, c2 = st.columns([1, 5])
-    with c1:
+    col1, col2 = st.columns([1, 5])
+    with col1:
         if logo_exists:
             st.image(LOGO_PATH, width=120)
-    with c2:
+    with col2:
         st.title("CogNet Advisor")
         st.markdown("*Cognitive Graph-Based Personalized Course Recommendation System using FSLSM*")
 
     with st.sidebar:
         st.header("API Key")
-        saved = load_api_key()
-        if saved:
-            st.success("API key loaded.")
+        saved_key = load_api_key()
+        if saved_key:
+            st.success("API key loaded from local storage.")
             if st.button("Clear saved API key"):
                 clear_api_key()
                 st.rerun()
-            api_key = saved
+            api_key = saved_key
         else:
             api_key = st.text_input("OpenAI API Key", type="password")
-            remember = st.checkbox("Remember my API key")
+            remember = st.checkbox("Remember my API key (saved locally)")
             if api_key and remember:
                 save_api_key(api_key)
-                st.success("Key saved.")
+                st.success("Key saved for future sessions.")
         if not api_key:
             st.warning("Please enter your OpenAI API key.")
             st.stop()
@@ -2233,17 +2279,8 @@ def main():
 
         st.header("Student Profile")
         name = st.text_input("Name", "Student")
-        country = st.selectbox("Country", ["Pakistan", "USA", "UK", "Canada", "Australia",
-                                          "Germany", "France", "India", "China", "Japan",
-                                          "South Korea", "Singapore", "Malaysia", "UAE",
-                                          "Saudi Arabia", "Egypt", "South Africa", "Brazil",
-                                          "Mexico", "Italy", "Spain", "Netherlands",
-                                          "Sweden", "Norway", "Russia", "Other"])
-        degree = st.selectbox("Degree", ["BS Computer Science", "BS Artificial Intelligence",
-                                        "BS Software Engineering", "BS Data Science",
-                                        "BS Cybersecurity", "MS Computer Science",
-                                        "MS Data Science", "MS Artificial Intelligence",
-                                        "PhD Computer Science", "BBA", "MBA", "Other"])
+        country = st.selectbox("Country", ["Pakistan", "USA", "UK", "Canada", "Australia", "Germany", "France", "India", "China", "Japan", "South Korea", "Singapore", "Malaysia", "UAE", "Saudi Arabia", "Egypt", "South Africa", "Brazil", "Mexico", "Italy", "Spain", "Netherlands", "Sweden", "Norway", "Russia", "Other"])
+        degree = st.selectbox("Degree", ["BS Computer Science", "BS Artificial Intelligence", "BS Software Engineering", "BS Data Science", "BS Cybersecurity", "MS Computer Science", "MS Data Science", "MS Artificial Intelligence", "PhD Computer Science", "BBA", "MBA", "Other"])
         semester = st.selectbox("Academic Year", list(range(2020, 2031)), index=6)
         university = st.text_input("University (optional)")
 
@@ -2255,177 +2292,220 @@ def main():
         if not courses:
             st.warning("Please enter at least one course.")
             st.stop()
+
         if st.button("Start Assessment", type="primary"):
             st.session_state["start_assessment"] = True
 
-    llm, active_model = build_llm()
-    st.sidebar.caption(f"🧠 Active model: `{active_model}`")
+    llm = ChatOpenAI(model="gpt-6-luna", temperature=0.2)
     embeddings = OpenAIEmbeddings()
 
-    for k, v in [("start_assessment", False), ("answers", []),
-                 ("agent", FSLSMAgent(llm)), ("profile", None),
-                 ("course_features", None), ("comparison_results", None),
-                 ("best_course", None), ("explanation", None), ("cg", None),
-                 ("analysis_started", False), ("simple_fig", None),
-                 ("pdf_buffer", None), ("rag_log", []),
-                 ("course_contexts", {}), ("multi_graph", None),
-                 ("neo4j_status", None)]:
-        if k not in st.session_state:
-            st.session_state[k] = v
+    if "start_assessment" not in st.session_state:
+        st.session_state.start_assessment = False
+    if "answers" not in st.session_state:
+        st.session_state.answers = []
+    if "agent" not in st.session_state:
+        st.session_state.agent = FSLSMAgent(llm)
+    if "profile" not in st.session_state:
+        st.session_state.profile = None
+    if "course_features" not in st.session_state:
+        st.session_state.course_features = None
+    if "comparison_results" not in st.session_state:
+        st.session_state.comparison_results = None
+    if "best_course" not in st.session_state:
+        st.session_state.best_course = None
+    if "explanation" not in st.session_state:
+        st.session_state.explanation = None
+    if "cg" not in st.session_state:
+        st.session_state.cg = None
+    if "analysis_started" not in st.session_state:
+        st.session_state.analysis_started = False
+    if "simple_fig" not in st.session_state:
+        st.session_state.simple_fig = None
+    if "pdf_buffer" not in st.session_state:
+        st.session_state.pdf_buffer = None
 
+    # --- MODIFIED: All questions on one page ---
     if st.session_state.start_assessment and st.session_state.profile is None:
         st.subheader("FSLSM Questionnaire")
-        st.markdown("Please answer all 44 questions below.")
+        st.markdown("Please answer all 44 questions below. Choose the option that best fits you.")
         answers = {}
+        # Use a form to capture all answers at once
         with st.form(key="fslsm_form"):
-            for idx, (qt, dim, pole) in enumerate(FSLSM_QUESTIONS):
-                oa, ob = extract_options(qt)
-                clean = re.sub(r'\s*\(a\)\s*.*?\s*\(b\)\s*.*', '', qt).strip()
-                choice = st.radio(f"Q{idx+1}: {clean}",
-                                  [f"(a) {oa}", f"(b) {ob}"],
-                                  key=f"q_{idx}", index=None)
+            for idx, (q_text, dim, pole) in enumerate(FSLSM_QUESTIONS):
+                opt_a, opt_b = extract_options(q_text)
+                clean_q = re.sub(r'\s*\(a\)\s*.*?\s*\(b\)\s*.*', '', q_text).strip()
+                # Use radio buttons
+                choice = st.radio(
+                    f"Q{idx+1}: {clean_q}",
+                    [f"(a) {opt_a}", f"(b) {opt_b}"],
+                    key=f"q_{idx}",
+                    index=None
+                )
+                # Store selected value
                 answers[idx] = choice
-            sub = st.form_submit_button("Submit All Answers")
-        if sub:
-            if any(answers.get(i) is None for i in range(len(FSLSM_QUESTIONS))):
-                st.warning("Please answer all questions.")
+            # Submit button
+            submitted = st.form_submit_button("Submit All Answers")
+        
+        if submitted:
+            # Process answers
+            all_answered = True
+            for idx in range(len(FSLSM_QUESTIONS)):
+                if answers.get(idx) is None:
+                    all_answered = False
+                    break
+            if not all_answered:
+                st.warning("Please answer all questions before submitting.")
             else:
-                for idx, (_, dim, pole) in enumerate(FSLSM_QUESTIONS):
-                    sel = "a" if answers[idx].startswith("(a)") else "b"
-                    d = 1 if sel == pole else -1
-                    st.session_state.answers.append((dim, d))
+                # Compute delta for each question
+                for idx, (q_text, dim, pole) in enumerate(FSLSM_QUESTIONS):
+                    choice = answers[idx]
+                    selected = "a" if choice.startswith("(a)") else "b"
+                    delta = 1 if selected == pole else -1
+                    st.session_state.answers.append((dim, delta))
                 st.session_state.agent.answers = st.session_state.answers
-                st.session_state.profile = st.session_state.agent.compute_profile()
-                st.success("Assessment complete!")
+                profile = st.session_state.agent.compute_profile()
+                st.session_state.profile = profile
+                st.success("Assessment complete! Click 'Analyze' to run the full analysis.")
                 if st.button("Analyze"):
                     st.session_state.analysis_started = True
                     st.rerun()
     else:
+        # Existing result display (unchanged)
         if st.session_state.profile is not None and st.session_state.best_course is not None:
             st.header("Results")
-            cc1, cc2, cc3 = st.columns(3)
-            with cc1:
-                st.subheader("Learning Style Profile")
-                for k in ['visual', 'sensing', 'active', 'global']:
-                    st.write(f"**{k.title()}**: {st.session_state.profile[k]:.3f}")
-            with cc2:
-                st.subheader(" ")
-                for k in ['verbal', 'intuitive', 'reflective', 'sequential']:
-                    st.write(f"**{k.title()}**: {st.session_state.profile[k]:.3f}")
-            with cc3:
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.subheader("Your Learning Style Profile")
+                st.write(f"**Visual**: {st.session_state.profile['visual']:.3f}")
+                st.write(f"**Sensing (Practical)**: {st.session_state.profile['sensing']:.3f}")
+                st.write(f"**Active**: {st.session_state.profile['active']:.3f}")
+                st.write(f"**Global**: {st.session_state.profile['global']:.3f}")
+            with col2:
+                st.subheader(" ") 
+                st.write(f"**Verbal**: {st.session_state.profile['verbal']:.3f}")
+                st.write(f"**Intuitive**: {st.session_state.profile['intuitive']:.3f}")
+                st.write(f"**Reflective**: {st.session_state.profile['reflective']:.3f}")
+                st.write(f"**Sequential**: {st.session_state.profile['sequential']:.3f}")
+            with col3:
                 st.subheader("Recommended Course")
                 st.success(f"**{st.session_state.best_course}**")
-                d = st.session_state.comparison_results[st.session_state.best_course]
-                st.write(f"Causal ITE: {d['ite']:+.4f}")
-                st.write(f"Predicted Grade: {d['predicted_grade']:.3f}")
-                if d.get('rscore') is not None:
-                    st.write(f"R-Score: {d['rscore']:+.4f}")
-
-            st.subheader("Learning Style Match (Primary Poles)")
-            bf = st.session_state.course_features[st.session_state.best_course]
-            match_df = pd.DataFrame([
-                {"Pole": "Visual", "Your Score": f"{st.session_state.profile['visual']:.2f}",
-                 "Course Feature (C_vis)": f"{bf.get('C_vis', 0.5):.2f}",
-                 "Match": f"{st.session_state.profile['visual']*bf.get('C_vis', 0.5):.2f}"},
-                {"Pole": "Sensing (Practical)", "Your Score": f"{st.session_state.profile['sensing']:.2f}",
-                 "Course Feature (C_prac)": f"{bf.get('C_prac', 0.5):.2f}",
-                 "Match": f"{st.session_state.profile['sensing']*bf.get('C_prac', 0.5):.2f}"},
-                {"Pole": "Global (Structured)", "Your Score": f"{st.session_state.profile['global']:.2f}",
-                 "Course Feature (C_struct)": f"{bf.get('C_struct', 0.5):.2f}",
-                 "Match": f"{st.session_state.profile['global']*bf.get('C_struct', 0.5):.2f}"},
-                {"Pole": "Active (proxy)", "Your Score": f"{st.session_state.profile['active']:.2f}",
-                 "Course Feature (proxy)": "0.50",
-                 "Match": f"{st.session_state.profile['active']*0.5:.2f}"},
-            ])
-            st.dataframe(match_df, use_container_width=True, hide_index=True)
+                st.write(f"ITE: {st.session_state.comparison_results[st.session_state.best_course]['ite']:.3f}")
+                st.write(f"Predicted Grade: {st.session_state.comparison_results[st.session_state.best_course]['predicted_grade']:.3f}")
 
             st.subheader("Comparative ITE Results")
-            for c, dd in st.session_state.comparison_results.items():
-                raw = dd.get('source_url', '')
-                src = clean_source_url(raw)
-                if src.lower().startswith('http'):
-                    src_disp = src[:80]
-                    pdf_status = "Cached PDF"
-                else:
-                    src_disp = "(semantic fallback — no URL)"
-                    pdf_status = "Not available"
-                iv = dd['ite']
-                if abs(iv) < 1e-6: iv = 0.0
-                st.write(f"**{c}**: Causal ITE = {iv:+.4f} "
-                         f"(Legacy: {dd['legacy_ite']:+.3f}), Grade = {dd['predicted_grade']:.3f} — "
-                         f"Source: {src_disp} — {dd.get('source_label', '')} — PDF: {pdf_status}")
+            for course, data in st.session_state.comparison_results.items():
+                src = data.get('source_url', 'Unknown')
+                src_clean = clean_source_url(src)
+                source_label = data.get('source_label', '')
+                pdf_status = "Cached PDF" if src != 'Unknown' and 'http' in src else "Not available"
+                causal_ite = data.get('ite', 0.0)
+                if abs(causal_ite) < 0.0005:
+                    causal_ite = 0.0
+                legacy_ite = data.get('legacy_ite', 0.0)
+                st.write(f"**{course}**: Causal ITE = {causal_ite:+.3f} (Legacy: {legacy_ite:+.3f}), Grade = {data['predicted_grade']:.3f}  -  Source: {src_clean}  -  {source_label}  -  PDF: {pdf_status}")
 
             st.subheader("Master Causal Explanation")
             st.write(st.session_state.explanation)
 
             st.subheader("Suggested Learning Resources")
-            for plat, cl in get_learning_resources(st.session_state.best_course).items():
-                st.write(f"**{plat}:** {', '.join(cl)}")
+            resources = get_learning_resources(st.session_state.best_course)
+            for platform, courses_list in resources.items():
+                st.write(f"**{platform}:** {', '.join(courses_list)}")
 
             st.subheader("Model Validation: 5-Fold Cross-Validation")
-            ds = os.path.join(BASE_DIR, "CogNet_Advisory_Data.csv")
-            if os.path.exists(ds):
-                with st.spinner("Running cross-validation..."):
+            st.markdown("*Comparing your Double ML against standard ML baselines on the same dataset.*")
+            
+            with st.spinner("Running cross-validation..."):
+                dataset_path = os.path.join(BASE_DIR, "CogNet_Advisory_Data.csv")
+                if os.path.exists(dataset_path):
                     try:
-                        dfc = pd.read_csv(ds, on_bad_lines='skip', low_memory=False)
-                        dfc.rename(columns={'Visual': 'visual', 'Sensing': 'sensing',
-                                           'Active': 'active', 'Global': 'global',
-                                           'GPA': 'prior_gpa', 'Course_Taken': 'course_taken',
-                                           'Final_Grade': 'final_grade'}, inplace=True)
-                        dfc, _ = clean_dataset(dfc)
-                        cvr = run_cross_validation_with_baselines(dfc, n_splits=5)
-                        st.dataframe(cvr, use_container_width=True)
+                        df_cv = pd.read_csv(dataset_path)
+                        df_cv.rename(columns={
+                            'Visual': 'visual',
+                            'Sensing': 'sensing',
+                            'Active': 'active',
+                            'Global': 'global',
+                            'GPA': 'prior_gpa',
+                            'Course_Taken': 'course_taken',
+                            'Final_Grade': 'final_grade'
+                        }, inplace=True)
+                        required_cols = ['visual', 'sensing', 'active', 'global', 'prior_gpa', 
+                                         'C_vis', 'C_prac', 'C_struct', 'final_grade']
+                        df_cv = df_cv.dropna(subset=required_cols)
+                        cv_results = run_cross_validation_with_baselines(df_cv, n_splits=5)
+                        st.dataframe(cv_results, use_container_width=True)
+                        
+                        try:
+                            rmse_values = []
+                            methods = []
+                            for idx in cv_results.index:
+                                rmse_str = cv_results.loc[idx, 'RMSE (↓)']
+                                if rmse_str != 'N/A':
+                                    val = float(rmse_str.split('±')[0].strip())
+                                    rmse_values.append(val)
+                                    methods.append(idx)
+                            if rmse_values:
+                                best_idx = np.argmin(rmse_values)
+                                best_method = methods[best_idx]
+                                
+                                # Dynamically explain the result depending on which model wins
+                                if best_method == "Double ML":
+                                    st.success(f"Best performing method: Double ML has the lowest RMSE, validating the causal approach.")
+                                else:
+                                    st.success("Linear Regression shows the best raw predictive RMSE due to the high-noise nature of grades. However, Double ML provides the unbiased, causal estimates (ITE) required for accurate course recommendation.")
+                        except:
+                            pass
                     except Exception as e:
-                        st.warning(f"CV error: {e}")
-            else:
-                st.warning("Dataset not found for CV.")
-
-            if st.session_state.get("neo4j_status"):
-                neo_ok, neo_msg = st.session_state.neo4j_status
-                if neo_ok:
-                    st.success("Neo4j persistence: " + neo_msg)
+                        st.warning(f"Error loading dataset for cross-validation: {e}")
                 else:
-                    st.info("Hybrid graph runtime is active in NetworkX. Neo4j persistence is not connected: " + str(neo_msg))
+                    st.warning("Original dataset `CogNet_Advisory_Data.csv` not found for cross-validation. Please ensure the file exists.")
 
             if st.session_state.simple_fig is not None:
-                st.subheader("Multi-Course Cognitive Graph")
-                st.pyplot(st.session_state.simple_fig, use_container_width=True)
+                st.subheader("Multi-Course Cognitive Overlay")
+                st.pyplot(st.session_state.simple_fig)
 
             if st.session_state.cg:
                 st.subheader("Comprehensive Cognitive Graph")
                 fig = visualize_comparative_cognitive_graph(
-                    st.session_state.cg, st.session_state.profile,
+                    st.session_state.cg,
+                    st.session_state.profile,
                     st.session_state.comparison_results,
-                    title=f"Comprehensive Cognitive Graph: {name}")
-                st.pyplot(fig, use_container_width=True)
-                st.caption(f"Graph contains {len(st.session_state.cg.V)} nodes and {len(st.session_state.cg.E)} directed relationships.")
+                    title=f"Comprehensive Cognitive Graph: {name} -> Context -> Courses -> Concepts",
+                    save_files=False
+                )
+                st.pyplot(fig)
 
             with st.expander("Reasoning Trace"):
-                for s in st.session_state.cg.reasoning_trace:
-                    st.write(f"- {s}")
+                for step in st.session_state.cg.reasoning_trace:
+                    st.write(f"- {step}")
 
-            with st.expander("🔧 RAG Retrieval Log"):
-                for entry in st.session_state.get("rag_log", []):
-                    st.text(entry)
-
-            cd, cr = st.columns([2, 1])
-            with cd:
+            col_dl, col_reset = st.columns([2, 1])
+            with col_dl:
                 if st.session_state.pdf_buffer is not None:
-                    st.download_button("Download Full Report (PDF)",
-                                       data=st.session_state.pdf_buffer,
-                                       file_name=f"CogNet_Advisor_Report_{name}.pdf",
-                                       mime="application/pdf", use_container_width=True)
-            with cr:
+                    st.download_button(
+                        label="Download Full Report (PDF)",
+                        data=st.session_state.pdf_buffer,
+                        file_name=f"CogNet_Advisor_Report_{name}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True
+                    )
+            with col_reset:
                 if st.button("Start New Assessment", use_container_width=True):
-                    for k in ["start_assessment", "profile", "course_features",
-                              "comparison_results", "best_course", "explanation",
-                              "cg", "analysis_started", "simple_fig", "pdf_buffer",
-                              "course_contexts", "multi_graph", "neo4j_status"]:
-                        st.session_state[k] = None
-                    st.session_state["answers"] = []
-                    st.session_state["rag_log"] = []
-                    st.session_state.agent.answers = []
+                    st.session_state.start_assessment = False
+                    st.session_state.profile = None
+                    st.session_state.answers = []
+                    st.session_state.course_features = None
+                    st.session_state.comparison_results = None
+                    st.session_state.best_course = None
+                    st.session_state.explanation = None
+                    st.session_state.cg = None
+                    st.session_state.analysis_started = False
+                    st.session_state.simple_fig = None
+                    st.session_state.pdf_buffer = None
+                    if "agent" in st.session_state:
+                        st.session_state.agent.answers = []
                     st.rerun()
+
         elif st.session_state.profile is not None:
             if st.button("Run Full Analysis (this may take a few minutes)"):
                 st.session_state.analysis_started = True
@@ -2433,57 +2513,62 @@ def main():
 
         if st.session_state.get("analysis_started", False) and st.session_state.best_course is None:
             with st.spinner("Fetching curriculum data and analyzing..."):
-                prep = BackgroundRAGPreparer(llm, embeddings)
-                prep.run(country, degree, courses, university if university else None)
-                st.session_state.rag_log = prep.log
-                cf = prep.course_features if prep.is_ready else {
-                    c: {"C_vis": 0.5, "C_prac": 0.5, "C_struct": 0.5,
-                        "credit_hours": "Unknown", "source_url": "Fallback"} for c in courses
-                }
-                st.session_state.course_features = cf
+                preparer = BackgroundRAGPreparer(llm, embeddings)
+                preparer.run(country, degree, courses, university if university else None)
+                if preparer.is_ready:
+                    course_features = preparer.course_features
+                else:
+                    course_features = {c: {"C_vis":0.5, "C_prac":0.5, "C_struct":0.5, "credit_hours":"Unknown", "source_url":"Fallback"} for c in courses}
+                st.session_state.course_features = course_features
 
-                bc, crs, exp, _ = get_comparative_analysis(
-                    st.session_state.profile, cf, llm,
+                best_course, comparison_results, explanation, df_loaded = get_comparative_analysis(
+                    st.session_state.profile, course_features, llm,
                     student_country=country,
-                    student_university=university if university else None)
-                st.session_state.best_course = bc
-                st.session_state.comparison_results = crs
-                st.session_state.explanation = exp
+                    student_university=university if university else None
+                )
+                st.session_state.best_course = best_course
+                st.session_state.comparison_results = comparison_results
+                st.session_state.explanation = explanation
 
-                st.session_state.course_contexts = getattr(prep, "course_contexts", {})
-                sf, multi_graph = visualize_multi_course_graph(
-                    st.session_state.profile, cf, crs, name,
+                simple_fig = visualize_multi_course_graph(
+                    st.session_state.profile, course_features, comparison_results, name,
                     student_country=country,
-                    student_university=university if university else None,
-                    return_graph=True)
-                st.session_state.simple_fig = sf
-                st.session_state.multi_graph = multi_graph
+                    student_university=university if university else None
+                )
+                st.session_state.simple_fig = simple_fig
 
                 cg = generate_comparative_cognitive_graph(
-                    student_name=name, profile=st.session_state.profile,
-                    courses=courses, course_features=cf,
-                    comparison_results=crs, best_course=bc,
-                    country=country, degree=degree, semester=str(semester),
+                    student_name=name,
+                    profile=st.session_state.profile,
+                    courses=courses,
+                    course_features=course_features,
+                    comparison_results=comparison_results,
+                    best_course=best_course,
+                    country=country,
+                    degree=degree,
+                    semester=str(semester),
                     university=university if university else None,
-                    n_steps=3, llm=llm,
-                    course_contexts=st.session_state.course_contexts)
+                    n_steps=3,
+                    llm=llm
+                )
                 st.session_state.cg = cg
 
-                # Hybrid persistence: NetworkX remains the runtime engine; Neo4j stores durable graph data.
-                neo_store = Neo4jGraphStore()
-                if neo_store.connected:
-                    ok1, msg1 = neo_store.persist_graph(multi_graph, "multi_course_comparison")
-                    ok2, msg2 = neo_store.persist_graph(cg.to_networkx(), "comprehensive_cognitive_graph")
-                    st.session_state.neo4j_status = (ok1 and ok2, msg1 + " " + msg2)
-                    neo_store.close()
-                else:
-                    st.session_state.neo4j_status = (False, neo_store.last_error)
-
-                pb = generate_pdf_report(
-                    st.session_state.profile, crs, exp, cg, sf,
-                    name, country, degree, semester, university, courses, cf,
-                    logo_path=LOGO_PATH if LOGO_PATH and os.path.exists(LOGO_PATH) else None)
-                st.session_state.pdf_buffer = pb
+                pdf_buffer = generate_pdf_report(
+                    st.session_state.profile,
+                    comparison_results,
+                    explanation,
+                    cg,
+                    simple_fig,
+                    name,
+                    country,
+                    degree,
+                    semester,
+                    university,
+                    courses,
+                    course_features,
+                    logo_path=LOGO_PATH if LOGO_PATH and os.path.exists(LOGO_PATH) else None
+                )
+                st.session_state.pdf_buffer = pdf_buffer
 
                 st.session_state.analysis_started = False
                 st.rerun()
