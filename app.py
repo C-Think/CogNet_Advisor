@@ -33,7 +33,7 @@ from sklearn.model_selection import KFold
 from econml.dml import LinearDML, CausalForestDML
 from econml.score import RScorer
 
-# --- NEO4J IMPORTS ---
+# --- NEO4J IMPORT ---
 from neo4j import GraphDatabase
 
 # ==========================================
@@ -192,7 +192,7 @@ def get_learning_resources_with_urls(course_name: str) -> Dict[str, List[Tuple[s
     return m[course_name]
 
 # ==========================================
-# SECTION 3: FSLSM QUESTION BANK
+# SECTION 3: FULL FSLSM QUESTION BANK
 # ==========================================
 FSLSM_QUESTIONS = [
     ("I understand something better after I (a) try it out. (b) think it through.", "ACT_REF", "a"),
@@ -371,32 +371,6 @@ def build_neo4j_graph(student_profile, course_features, best_course, comparison_
     except Exception as e:
         st.warning(f"Neo4j connection failed (Continuing without GraphRAG): {e}")
         return False
-
-def query_neo4j_graph(question, llm):
-    try:
-        driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
-        with driver.session() as session:
-            result = session.run(
-                """
-                MATCH (s:Student)-[:CONSIDERED]->(c:Course)
-                MATCH (c)-[m:MATCHES]->(p:FSLSM_Pole)
-                RETURN s.name as student, c.name as course, c.ite as ite, p.name as pole, m.strength as strength
-                """
-            )
-            context = [record.data() for record in result]
-        driver.close()
-        
-        prompt = f"""
-        Based on the following knowledge graph data, answer: {question}
-        
-        Data: {json.dumps(context, indent=2)}
-        
-        Provide a clear, advisor-friendly explanation.
-        """
-        response = llm.invoke(prompt)
-        return response.content
-    except Exception as e:
-        return f"GraphRAG query failed: {e}"
 
 # ==========================================
 # SECTION 6: GRAPH VISUALIZATION (UPDATED)
@@ -605,7 +579,12 @@ def main():
 
         st.header("Courses")
         course1 = st.text_input("Course 1", "Artificial Intelligence")
-        courses = [course1] if course1.strip() else []
+        course2 = st.text_input("Course 2", "Computer Networks")
+        course3 = st.text_input("Course 3", "Data Science")
+        courses = [c for c in [course1, course2, course3] if c.strip()]
+        if not courses:
+            st.warning("Please enter at least one course.")
+            st.stop()
             
         if st.button("Start Assessment", type="primary"):
             st.session_state["start_assessment"] = True
@@ -625,18 +604,18 @@ def main():
         st.subheader("FSLSM Questionnaire")
         answers = {}
         with st.form(key="fslsm_form"):
-            for idx, (qt, dim, pole) in enumerate(FSLSM_QUESTIONS[:5]): # Testing with 5 questions
+            for idx, (qt, dim, pole) in enumerate(FSLSM_QUESTIONS): # RESTORED 44 QUESTIONS
                 oa, ob = extract_options(qt)
                 clean = re.sub(r'\s*\(a\)\s*.*?\s*\(b\)\s*.*', '', qt).strip()
                 choice = st.radio(f"Q{idx+1}: {clean}", [f"(a) {oa}", f"(b) {ob}"], key=f"q_{idx}", index=None)
                 answers[idx] = choice
             sub = st.form_submit_button("Submit All Answers")
         if sub:
-            if any(answers.get(i) is None for i in range(5)):
+            if any(answers.get(i) is None for i in range(len(FSLSM_QUESTIONS))):
                 st.warning("Please answer all questions.")
             else:
                 st.session_state.answers = []
-                for idx, (_, dim, pole) in enumerate(FSLSM_QUESTIONS[:5]):
+                for idx, (_, dim, pole) in enumerate(FSLSM_QUESTIONS):
                     sel = "a" if answers[idx].startswith("(a)") else "b"
                     d = 1 if sel == pole else -1
                     st.session_state.answers.append((dim, d))
