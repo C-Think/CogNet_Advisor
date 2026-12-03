@@ -53,9 +53,9 @@ FALLBACK_MODEL = "gpt-3.5-turbo"
 MODEL_NAME = os.environ.get("OPENAI_MODEL", DEFAULT_MODEL)
 
 # Neo4j Config
-NEO4J_URI = os.getenv("NEO4J_URI", "neo4j://localhost:7687")
-NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
+NEO4J_URI = os.getenv("NEO4J_URI", "neo4j+s://9ae1c4f6.databases.neo4j.io")
+NEO4J_USER = os.getenv("NEO4J_USER", "9ae1c4f6")
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "wsKq90h82w498uW5I11x47pqYJNC4OX3u3GOelbtAxc")
 
 def load_api_key():
     try:
