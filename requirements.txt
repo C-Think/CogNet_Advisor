@@ -22,4 +22,3 @@ langchain-text-splitters
 chromadb
 neo4j
 neo4j-graphrag[openai]
-pip install neo4j python-dotenv
