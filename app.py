@@ -56,10 +56,10 @@ st.set_page_config(page_title="CogNet Advisor", page_icon="🧠", layout="wide")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
-NEO4J_URI = os.getenv("NEO4J_URI", "")
-NEO4J_USERNAME = os.getenv("NEO4J_USERNAME", os.getenv("NEO4J_USER", ""))
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "")
-NEO4J_DATABASE = os.getenv("NEO4J_DATABASE", "neo4j")
+NEO4J_URI = os.getenv("NEO4J_URI", "neo4j+s://9ae1c4f6.databases.neo4j.io")
+NEO4J_USERNAME = os.getenv("NEO4J_USERNAME", os.getenv("NEO4J_USER", "9ae1c4f6"))
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "wsKq90h82w498uW5I11x47pqYJNC4OX3u3GOelbtAxc")
+NEO4J_DATABASE = os.getenv("NEO4J_DATABASE", "9ae1c4f6")
 
 # ---------------------------------------------------------------------
 # 2. FSLSM 44-item questionnaire
